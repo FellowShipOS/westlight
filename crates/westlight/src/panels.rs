@@ -1,0 +1,225 @@
+//! The filmstrip, and the cards that float over the picture: Open With and
+//! Properties.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use iced::widget::{button, column, container, image, row, scrollable, space, text};
+use iced::{Alignment, Background, Border, Element, Length, Theme};
+use westlight_core::Entry;
+use westlight_core::details::{self, Details};
+
+use crate::look::look;
+use crate::{Message, ui};
+
+pub const FILMSTRIP_ID: &str = "filmstrip";
+pub const TILE: f32 = 76.0;
+pub const GAP: f32 = 6.0;
+/// The filmstrip's height, with its padding.
+pub const STRIP: f32 = TILE + 24.0;
+/// How many tiles either side of the one shown are drawn; the rest of the
+/// strip is empty space of the right width, so ten thousand pictures cost
+/// what eighty do.
+pub const REACH: usize = 40;
+
+/// A thumbnail asked for, made, or not makeable.
+#[derive(Debug, Clone)]
+pub enum Thumb {
+    Asked,
+    Ready(image::Handle),
+    None,
+}
+
+/// The tiles worth asking thumbnails for: those near the one shown.
+pub fn wanted(list: &[Entry], index: usize, thumbs: &HashMap<PathBuf, Thumb>) -> Vec<freedesktop_thumbnails::Job> {
+    let from = index.saturating_sub(REACH / 2);
+    let to = (index + REACH / 2 + 1).min(list.len());
+    let mut near: Vec<usize> = (from..to).collect();
+    // Nearest first.
+    near.sort_by_key(|i| i.abs_diff(index));
+    near.into_iter()
+        .map(|i| &list[i])
+        .filter(|e| !thumbs.contains_key(&e.path) && e.format != westlight_core::Format::Svg)
+        .map(|e| freedesktop_thumbnails::Job { path: e.path.clone(), mtime: seconds(e), size: freedesktop_thumbnails::Size::Normal })
+        .collect()
+}
+
+pub fn seconds(e: &Entry) -> u64 {
+    e.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Where to scroll so the tile shown is in the middle.
+pub fn centre_offset(index: usize, width: f32) -> f32 {
+    (index as f32 * (TILE + GAP) + TILE / 2.0 - width / 2.0).max(0.0)
+}
+
+pub fn filmstrip<'a>(list: &'a [Entry], index: usize, thumbs: &'a HashMap<PathBuf, Thumb>) -> Element<'a, Message> {
+    let l = look();
+    let from = index.saturating_sub(REACH);
+    let to = (index + REACH + 1).min(list.len());
+    let mut tiles = row![].spacing(GAP).align_y(Alignment::Center);
+    if from > 0 {
+        tiles = tiles.push(space::horizontal().width(from as f32 * (TILE + GAP) - GAP));
+    }
+    for (i, entry) in list.iter().enumerate().take(to).skip(from) {
+        let inside: Element<'a, Message> = match thumbs.get(&entry.path) {
+            Some(Thumb::Ready(handle)) => image(handle.clone()).content_fit(iced::ContentFit::Cover).width(TILE - 6.0).height(TILE - 6.0).border_radius(4.0).into(),
+            _ => container(text(entry.format.label()).size(12).color(l.muted)).center(TILE - 6.0).into(),
+        };
+        let current = i == index;
+        let tile = button(inside).padding(2).width(TILE).height(TILE).on_press(Message::Jump(i)).style(move |_: &Theme, status| {
+            let l = look();
+            let edge = if current { l.accent } else if matches!(status, button::Status::Hovered) { l.border } else { l.sunk };
+            button::Style {
+                background: Some(Background::Color(l.sunk)),
+                border: Border { color: edge, width: if current { 2.0 } else { 1.0 }, radius: 6.0.into() },
+                ..Default::default()
+            }
+        });
+        tiles = tiles.push(tile);
+    }
+    if to < list.len() {
+        tiles = tiles.push(space::horizontal().width((list.len() - to) as f32 * (TILE + GAP)));
+    }
+    let strip = scrollable(container(tiles).padding([10, 12]))
+        .id(FILMSTRIP_ID)
+        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4)));
+    container(strip).height(STRIP).width(Length::Fill).style(ui::bar).into()
+}
+
+/// A card in the middle of the picture, with a title and Close.
+fn card<'a>(title: String, body: Element<'a, Message>, width: f32) -> Element<'a, Message> {
+    let l = look();
+    let head = row![
+        text(title).size(17),
+        space::horizontal(),
+        button(ui::icon("close", 16.0, l.muted)).padding(6).style(ui::quiet).on_press(Message::Escape),
+    ]
+    .align_y(Alignment::Center);
+    let card = container(column![head, body].spacing(12).width(width)).padding(18).style(ui::card);
+    container(card).center(Length::Fill).into()
+}
+
+/// Open With: the default app first, then the others for the type.
+pub fn open_with<'a>(name: &str, apps: Option<&'a Result<open_with::ForType, String>>) -> Element<'a, Message> {
+    let l = look();
+    let body: Element<'a, Message> = match apps {
+        None => text("Finding the apps\u{2026}").size(15).color(l.muted).into(),
+        Some(Err(why)) => text(why.clone()).size(15).color(l.bad).into(),
+        Some(Ok(for_type)) if for_type.default.is_none() && for_type.others.is_empty() => {
+            text("No app on this computer says it opens this type of picture.").size(15).color(l.muted).into()
+        }
+        Some(Ok(for_type)) => {
+            let mut list = column![].spacing(2);
+            let entry = |app: &'a open_with::App, default: bool| {
+                let mut line = row![text(app.name.clone()).size(15)].align_y(Alignment::Center);
+                if default {
+                    line = line.push(space::horizontal()).push(container(text("Default").size(12)).padding([2, 8]).style(ui::badge));
+                }
+                button(line).padding([8, 12]).width(Length::Fill).style(ui::quiet).on_press(Message::Launch(app.id.clone(), app.name.clone()))
+            };
+            if let Some(app) = &for_type.default {
+                list = list.push(entry(app, true));
+            }
+            for app in &for_type.others {
+                list = list.push(entry(app, false));
+            }
+            scrollable(list).height(Length::Shrink).into()
+        }
+    };
+    card(format!("Open \u{201c}{name}\u{201d} with"), body, 340.0)
+}
+
+/// What is known about the picture shown.
+pub struct Facts<'a> {
+    pub entry: &'a Entry,
+    pub pixels: Option<(u32, u32)>,
+    pub animated: Option<usize>,
+    pub profile: Option<&'a str>,
+}
+
+pub fn properties<'a>(facts: Facts<'a>, details: Option<&'a Details>) -> Element<'a, Message> {
+    let l = look();
+    let e = facts.entry;
+    let mut rows: Vec<(&'static str, String)> = vec![
+        ("Name", e.name.clone()),
+        ("Folder", e.path.parent().map(|p| p.display().to_string()).unwrap_or_default()),
+        (
+            "Type",
+            match facts.animated {
+                Some(n) => format!("{}, animated ({n} frames)", e.format.description()),
+                None => e.format.description().to_string(),
+            },
+        ),
+    ];
+    if let Some((w, h)) = facts.pixels {
+        rows.push(("Size", format!("{w} \u{00d7} {h} pixels ({:.1} megapixels)", w as f64 * h as f64 / 1e6)));
+    }
+    rows.push(("File size", format!("{} ({} bytes)", crate::size_text(e.size), group(e.size))));
+    if let Some(m) = e.modified {
+        rows.push(("Modified", when(m)));
+    }
+    rows.push((
+        "Colours",
+        match facts.profile {
+            Some(name) if name.to_ascii_lowercase().contains("srgb") => format!("{name} profile"),
+            Some(name) => format!("{name} profile, shown converted for the screen"),
+            None => "No colour profile (sRGB assumed)".into(),
+        },
+    ));
+    match details {
+        None => rows.push(("Photo details", "Reading\u{2026}".into())),
+        Some(d) if d.is_empty() => rows.push(("Photo details", "None recorded".into())),
+        Some(d) => {
+            for (label, value) in [("Taken", &d.taken), ("Camera", &d.camera), ("Lens", &d.lens), ("Exposure", &d.exposure)] {
+                if let Some(v) = value {
+                    rows.push((label, v.clone()));
+                }
+            }
+            if let Some(at) = d.location {
+                rows.push(("Location", details::location_text(at)));
+            }
+        }
+    }
+    let mut body = column![].spacing(8);
+    for (label, value) in rows {
+        body = body.push(row![text(label).size(14).color(l.muted).width(110), text(value).size(14).width(Length::Fill)].spacing(12));
+    }
+    card("Properties".into(), body.into(), 460.0)
+}
+
+/// "2,345,678"
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "30 November 2026, 17:05", in local time.
+fn when(t: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(t).format("%-d %B %Y, %H:%M").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn big_numbers_are_grouped() {
+        assert_eq!(group(7), "7");
+        assert_eq!(group(1234), "1,234");
+        assert_eq!(group(2345678), "2,345,678");
+    }
+
+    #[test]
+    fn the_strip_scrolls_the_tile_shown_to_the_middle() {
+        assert_eq!(centre_offset(0, 800.0), 0.0);
+        assert_eq!(centre_offset(100, 800.0), 100.0 * (TILE + GAP) + TILE / 2.0 - 400.0);
+    }
+}

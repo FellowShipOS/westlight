@@ -10,6 +10,8 @@
 
 mod actions;
 mod look;
+mod opening;
+mod panels;
 mod strider;
 mod ui;
 mod zoom;
@@ -22,7 +24,11 @@ use std::time::Duration;
 use iced::widget::{button, column, container, image, mouse_area, row, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Font, Length, Point, Size, Subscription, Task, Theme, keyboard, mouse, window};
 use freedesktop_trash::Trashed;
+use westlight_core::details::Details;
 use westlight_core::{Decoded, Entry};
+
+use opening::{Opening, Source};
+use panels::Thumb;
 
 use actions::WallpaperFit;
 
@@ -49,6 +55,8 @@ struct Loaded {
     stated_size: Option<(u32, u32)>,
     /// Shown turned by its orientation tag.
     turned: bool,
+    /// The embedded colour profile's name.
+    profile: Option<String>,
 }
 
 impl std::fmt::Debug for Loaded {
@@ -96,6 +104,8 @@ struct App {
     problem: Option<String>,
     /// What the last action did, shown over the bottom of the picture.
     notice: Option<Notice>,
+    /// Bumped with each new notice, so an old one's timer leaves it be.
+    notice_generation: u64,
     /// The last picture moved to the Trash, its entry and where it was in
     /// the list, for Undo.
     trashed: Option<(Trashed, Entry, usize)>,
@@ -106,7 +116,40 @@ struct App {
     /// The wallpaper choice is open, with this fit picked (arrows move it,
     /// Enter takes it).
     choosing_fit: Option<usize>,
+    /// Where the list came from, which decides how it follows the folder.
+    source: Source,
+    /// A look at the folder is under way.
+    listing: bool,
+    /// A card over the picture: Open With or Properties.
+    card: Option<Card>,
+    /// The apps for the picture's type, for Open With.
+    apps: Option<Result<open_with::ForType, String>>,
+    /// The picture's EXIF details, for Properties.
+    details: Option<(PathBuf, Details)>,
+    slideshow: Option<Slideshow>,
+    filmstrip: bool,
+    thumbs: HashMap<PathBuf, Thumb>,
+    thumbnailer: freedesktop_thumbnails::Thumbnailer,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Card {
+    OpenWith,
+    Properties,
+}
+
+/// A slideshow under way (spec, "Everyday viewer actions").
+#[derive(Debug, Clone, Copy)]
+struct Slideshow {
+    seconds: u64,
+    paused: bool,
+    /// Bumped on every restart of the timer, so an old timer stops.
+    generation: u64,
+    /// The hint at the bottom is showing.
+    hint: bool,
+}
+
+const SLIDE_SECONDS: [u64; 7] = [2, 3, 5, 8, 10, 20, 30];
 
 #[derive(Debug, Clone)]
 struct Notice {
@@ -162,57 +205,23 @@ enum Message {
     Browse,
     /// Something on screen that isn't built yet: say so, and when it comes.
     NotYet(&'static str),
-}
-
-/// What the command line asked for: the pictures to go through and which
-/// one to show first.
-fn from_arguments(args: &[PathBuf]) -> (Vec<Entry>, usize, Option<String>) {
-    match args {
-        [] => (Vec::new(), 0, None),
-        [one] if one.is_dir() => {
-            let order = strider::folder_order(one);
-            match westlight_core::list_folder(one, order, None) {
-                Ok(list) if list.is_empty() => (list, 0, Some(format!("There are no pictures in {}.", one.display()))),
-                Ok(list) => (list, 0, None),
-                Err(e) => (Vec::new(), 0, Some(format!("{} couldn't be read: {e}", one.display()))),
-            }
-        }
-        [one] => {
-            let path = std::path::absolute(one).unwrap_or_else(|_| one.clone());
-            let Some(opened) = Entry::read(&path) else {
-                let why = if path.exists() {
-                    format!("Westlight can't open {}: it isn't a type of picture Westlight knows.", name_of(&path))
-                } else {
-                    format!("{} doesn't exist.", path.display())
-                };
-                return (Vec::new(), 0, Some(why));
-            };
-            let Some(dir) = path.parent() else { return (vec![opened], 0, None) };
-            let order = strider::folder_order(dir);
-            let mut list = westlight_core::list_folder(dir, order, Some(&path)).unwrap_or_default();
-            let index = match list.iter().position(|e| e.path == path) {
-                Some(i) => i,
-                None => {
-                    // The folder couldn't be listed (no permission to read
-                    // it, say): show the one picture.
-                    list = vec![opened];
-                    0
-                }
-            };
-            (list, index, None)
-        }
-        // Several pictures: just those, in the order given (spec, rule 5).
-        many => {
-            let list: Vec<Entry> =
-                many.iter().filter_map(|p| Entry::read(&std::path::absolute(p).unwrap_or_else(|_| p.clone()))).collect();
-            let problem = list.is_empty().then(|| "None of those files are pictures Westlight can open.".to_string());
-            (list, 0, problem)
-        }
-    }
-}
-
-fn name_of(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+    OpenDialog,
+    Chosen(Result<Option<PathBuf>, String>),
+    CheckFolder,
+    Relisted(Option<Vec<Entry>>),
+    OpenWith,
+    AppsFor(Result<open_with::ForType, String>),
+    Launch(String, String),
+    Properties,
+    DetailsRead(PathBuf, Details),
+    ToggleFilmstrip,
+    Thumb(freedesktop_thumbnails::Done),
+    Jump(usize),
+    Slideshow,
+    NoticeTimeout(u64),
+    SlideTick(u64),
+    SlideHint(u64),
+    Space,
 }
 
 /// Decode on a blocking thread and turn the pixels into image handles.
@@ -227,7 +236,7 @@ async fn decode(path: PathBuf) -> Result<Arc<Loaded>, String> {
                 .map(|f| (image::Handle::from_rgba(f.picture.width, f.picture.height, f.picture.rgba), f.delay))
                 .collect(),
         };
-        Ok(Arc::new(Loaded { width, height, frames, note: opened.note, stated_size: opened.stated_size, turned: opened.turned }))
+        Ok(Arc::new(Loaded { width, height, frames, note: opened.note, stated_size: opened.stated_size, turned: opened.turned, profile: opened.profile }))
     })
     .await
     .unwrap_or_else(|e| Err(format!("Westlight stopped while reading this picture: {e}")))
@@ -236,7 +245,8 @@ async fn decode(path: PathBuf) -> Result<Arc<Loaded>, String> {
 impl App {
     fn boot() -> (Self, Task<Message>) {
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        let (list, index, problem) = from_arguments(&args);
+        let Opening { list, index, problem, source } = opening::open(&args);
+        let (thumbnailer, thumbs_made) = freedesktop_thumbnails::Thumbnailer::start();
         let size = Size::new(1200.0, 780.0);
         let mut settings = window::Settings { size, min_size: Some(Size::new(420.0, 300.0)), ..Default::default() };
         settings.platform_specific.application_id = APP_ID.into();
@@ -259,13 +269,40 @@ impl App {
             animation: 0,
             problem,
             notice: None,
+            notice_generation: 0,
             trashed: None,
             choosing_fit: None,
             editing: false,
             menu: false,
+            source,
+            listing: false,
+            card: None,
+            apps: None,
+            details: None,
+            slideshow: None,
+            filmstrip: false,
+            thumbs: HashMap::new(),
+            thumbnailer,
         };
         let load = app.show(index);
-        (app, Task::batch([open.map(|_| Message::Opened), load]))
+        (app, Task::batch([open.map(|_| Message::Opened), load, Task::run(thumbs_made, Message::Thumb)]))
+    }
+
+    /// Start again on what the Open dialog chose.
+    fn load(&mut self, opening: Opening) -> Task<Message> {
+        let Opening { list, index, problem, source } = opening;
+        self.list = list;
+        self.source = source;
+        self.problem = problem;
+        self.cache.clear();
+        self.trashed = None;
+        self.card = None;
+        if self.list.is_empty() {
+            self.shown = Shown::Nothing;
+            self.animation += 1;
+            return Task::none();
+        }
+        self.show(index)
     }
 
     fn current(&self) -> Option<&Entry> {
@@ -278,9 +315,10 @@ impl App {
             return self.window_size;
         }
         let panel = if self.editing { PANEL } else { 0.0 };
+        let strip = if self.filmstrip { panels::STRIP } else { 0.0 };
         Size::new(
             (self.window_size.width - panel - 2.0 * MARGIN).max(1.0),
-            (self.window_size.height - TOOLBAR - STATUS - 2.0 * MARGIN).max(1.0),
+            (self.window_size.height - TOOLBAR - STATUS - strip - 2.0 * MARGIN).max(1.0),
         )
     }
 
@@ -317,7 +355,95 @@ impl App {
                 tasks.push(self.request(path));
             }
         }
+        tasks.push(self.follow_filmstrip());
+        if self.card == Some(Card::Properties) {
+            tasks.push(self.read_details());
+        } else if self.card == Some(Card::OpenWith) {
+            tasks.push(self.find_apps());
+        }
         Task::batch(tasks)
+    }
+
+    fn navigate(&mut self, message: Message) -> Task<Message> {
+        let last = self.list.len().saturating_sub(1);
+        let to = match message {
+            Message::Next if self.index < last => self.index + 1,
+            Message::Previous if self.index > 0 => self.index - 1,
+            Message::First if !self.list.is_empty() => 0,
+            Message::Last if !self.list.is_empty() => last,
+            _ => return Task::none(),
+        };
+        self.show(to)
+    }
+
+    /// Ask for the thumbnails near the picture shown and bring its tile to
+    /// the middle of the strip.
+    fn follow_filmstrip(&mut self) -> Task<Message> {
+        if !self.filmstrip {
+            return Task::none();
+        }
+        let jobs = panels::wanted(&self.list, self.index, &self.thumbs);
+        for job in &jobs {
+            self.thumbs.insert(job.path.clone(), Thumb::Asked);
+        }
+        self.thumbnailer.want(jobs);
+        let x = panels::centre_offset(self.index, self.window_size.width);
+        iced::widget::operation::scroll_to(panels::FILMSTRIP_ID, iced::widget::scrollable::AbsoluteOffset { x, y: 0.0 })
+    }
+
+    fn read_details(&mut self) -> Task<Message> {
+        let Some(path) = self.current().map(|e| e.path.clone()) else { return Task::none() };
+        if self.details.as_ref().is_some_and(|(p, _)| *p == path) {
+            return Task::none();
+        }
+        self.details = None;
+        Task::perform(
+            async move {
+                let read = path.clone();
+                let details = tokio::task::spawn_blocking(move || westlight_core::details::read(&read)).await.unwrap_or_default();
+                (path, details)
+            },
+            |(path, details)| Message::DetailsRead(path, details),
+        )
+    }
+
+    fn find_apps(&mut self) -> Task<Message> {
+        let Some(path) = self.current().map(|e| e.path.clone()) else { return Task::none() };
+        self.apps = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let mime = open_with::type_of(&path);
+                    open_with::Cache::default().for_type(&mime)
+                })
+                .await
+                .map_err(|e| e.to_string())
+            },
+            Message::AppsFor,
+        )
+    }
+
+    /// (Re)start the slideshow's timer for one picture's time.
+    fn slide_timer(&mut self, after: Duration) -> Task<Message> {
+        let Some(show) = self.slideshow.as_mut() else { return Task::none() };
+        show.generation += 1;
+        if show.paused {
+            return Task::none();
+        }
+        let generation = show.generation;
+        Task::perform(tokio::time::sleep(after), move |_| Message::SlideTick(generation))
+    }
+
+    /// Show the slideshow's hint for a few seconds.
+    fn slide_hint(&mut self) -> Task<Message> {
+        let Some(show) = self.slideshow.as_mut() else { return Task::none() };
+        show.hint = true;
+        let generation = show.generation;
+        Task::perform(tokio::time::sleep(Duration::from_secs(3)), move |_| Message::SlideHint(generation))
+    }
+
+    fn slide_seconds(&self) -> Duration {
+        Duration::from_secs(self.slideshow.map_or(5, |s| s.seconds))
     }
 
     fn request(&mut self, path: PathBuf) -> Task<Message> {
@@ -364,7 +490,65 @@ impl App {
         window::set_mode(id, if on { window::Mode::Fullscreen } else { window::Mode::Windowed })
     }
 
+    /// Every message goes through here: a new notice gets a timer, so it
+    /// goes away by itself (a little later when it offers Undo).
     fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::NoticeTimeout(generation) = message {
+            if generation == self.notice_generation {
+                self.notice = None;
+            }
+            return Task::none();
+        }
+        let before = self.notice.as_ref().map(|n| n.words.clone());
+        let task = self.step(message);
+        let after = self.notice.as_ref().map(|n| (n.words.clone(), n.undo));
+        match after {
+            Some((words, undo)) if Some(&words) != before.as_ref() => {
+                self.notice_generation += 1;
+                let generation = self.notice_generation;
+                let wait = Duration::from_secs(if undo { 12 } else { 6 });
+                Task::batch([task, Task::perform(tokio::time::sleep(wait), move |_| Message::NoticeTimeout(generation))])
+            }
+            _ => task,
+        }
+    }
+
+    fn step(&mut self, message: Message) -> Task<Message> {
+        // During a slideshow: Space pauses, + and - change the time, and
+        // going by hand restarts the clock.
+        if let Some(show) = self.slideshow {
+            match message {
+                Message::Space => {
+                    if let Some(show) = self.slideshow.as_mut() {
+                        show.paused = !show.paused;
+                    }
+                    let timer = self.slide_timer(self.slide_seconds());
+                    return Task::batch([timer, self.slide_hint()]);
+                }
+                Message::ZoomIn | Message::ZoomOut => {
+                    let at = SLIDE_SECONDS.iter().position(|s| *s == show.seconds).unwrap_or(2);
+                    let at = match message {
+                        // + is faster: less time each.
+                        Message::ZoomIn => at.saturating_sub(1),
+                        _ => (at + 1).min(SLIDE_SECONDS.len() - 1),
+                    };
+                    if let Some(show) = self.slideshow.as_mut() {
+                        show.seconds = SLIDE_SECONDS[at];
+                    }
+                    let timer = self.slide_timer(self.slide_seconds());
+                    return Task::batch([timer, self.slide_hint()]);
+                }
+                Message::Next | Message::Previous | Message::First | Message::Last => {
+                    let moved = self.navigate(message);
+                    let timer = self.slide_timer(self.slide_seconds());
+                    return Task::batch([moved, timer]);
+                }
+                _ => {}
+            }
+        }
+        if matches!(message, Message::Space) {
+            return self.update(Message::Next);
+        }
         // While the wallpaper choice is open, the arrows and Enter are its.
         if let Some(picked) = self.choosing_fit {
             let last = WallpaperFit::ALL.len() - 1;
@@ -401,15 +585,16 @@ impl App {
                     }
                     Err(why) => {
                         self.shown = Shown::Failed(why);
+                        if self.slideshow.is_some_and(|s| !s.paused) {
+                            let name = self.current().map(|e| e.name.clone()).unwrap_or_default();
+                            self.notice = Some(Notice::bad(format!("Skipped \u{201c}{name}\u{201d}: it couldn't be opened.")));
+                            return self.slide_timer(Duration::from_secs(1));
+                        }
                         Task::none()
                     }
                 }
             }
-            Message::Next if self.index + 1 < self.list.len() => self.show(self.index + 1),
-            Message::Previous if self.index > 0 => self.show(self.index - 1),
-            Message::First if !self.list.is_empty() => self.show(0),
-            Message::Last if !self.list.is_empty() => self.show(self.list.len() - 1),
-            Message::Next | Message::Previous | Message::First | Message::Last => Task::none(),
+            Message::Next | Message::Previous | Message::First | Message::Last => self.navigate(message),
             Message::ZoomIn | Message::ZoomOut => {
                 if let Some(picture) = self.picture_size() {
                     let canvas = self.canvas();
@@ -430,6 +615,15 @@ impl App {
                 Task::none()
             }
             Message::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
+            Message::Escape if self.card.is_some() => {
+                self.card = None;
+                Task::none()
+            }
+            Message::Escape if self.slideshow.is_some() && self.choosing_fit.is_none() && !self.menu => {
+                self.slideshow = None;
+                self.notice = None;
+                self.set_fullscreen(false)
+            }
             Message::Escape if self.menu => {
                 self.menu = false;
                 Task::none()
@@ -540,6 +734,159 @@ impl App {
                 }
                 Task::none()
             }
+            Message::OpenDialog => {
+                self.menu = false;
+                let start = self.current().and_then(|e| e.path.parent()).map(Path::to_path_buf);
+                Task::perform(choose_picture(start), Message::Chosen)
+            }
+            Message::Chosen(Ok(Some(path))) => self.load(opening::open(&[path])),
+            Message::Chosen(Ok(None)) => Task::none(),
+            Message::Chosen(Err(why)) => {
+                self.notice = Some(Notice::bad(why));
+                Task::none()
+            }
+            Message::CheckFolder => {
+                if self.listing || self.source == Source::Nothing {
+                    return Task::none();
+                }
+                self.listing = true;
+                let source = self.source.clone();
+                let list = self.list.clone();
+                Task::perform(
+                    async move { tokio::task::spawn_blocking(move || opening::relist(&source, &list)).await.ok().flatten() },
+                    Message::Relisted,
+                )
+            }
+            Message::Relisted(fresh) => {
+                self.listing = false;
+                let Some(fresh) = fresh else { return Task::none() };
+                let Some(followed) = opening::follow(&self.list, self.index, fresh) else { return Task::none() };
+                let gone = (!followed.still_there).then(|| self.current().map(|e| e.name.clone())).flatten();
+                let changed = followed.changed.then(|| self.current().map(|e| e.path.clone())).flatten();
+                self.list = followed.list;
+                if let Some(path) = changed {
+                    self.cache.remove(&path);
+                }
+                if self.list.is_empty() {
+                    self.shown = Shown::Nothing;
+                    self.problem = Some("There are no pictures here any more.".into());
+                    self.animation += 1;
+                    return Task::none();
+                }
+                if let Some(name) = gone {
+                    self.notice = Some(Notice::bad(format!("\u{201c}{name}\u{201d} was moved or deleted.")));
+                    return self.show(followed.index);
+                }
+                if followed.changed {
+                    return self.show(followed.index);
+                }
+                // Still showing the same picture: only its place moved.
+                self.index = followed.index;
+                self.follow_filmstrip()
+            }
+            Message::OpenWith => {
+                self.menu = false;
+                if self.current().is_none() {
+                    return Task::none();
+                }
+                self.card = Some(Card::OpenWith);
+                self.find_apps()
+            }
+            Message::AppsFor(found) => {
+                self.apps = Some(found.map(tidy_apps));
+                Task::none()
+            }
+            Message::Launch(id, name) => {
+                self.card = None;
+                let Some(path) = self.current().map(|e| e.path.clone()) else { return Task::none() };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || open_with::launch(&id, &[path]).map(|()| format!("Opened in {name}.")))
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    Message::Done,
+                )
+            }
+            Message::Properties => {
+                self.menu = false;
+                if self.current().is_none() {
+                    return Task::none();
+                }
+                self.card = Some(Card::Properties);
+                self.read_details()
+            }
+            Message::DetailsRead(path, details) => {
+                if self.current().is_some_and(|e| e.path == path) {
+                    self.details = Some((path, details));
+                }
+                Task::none()
+            }
+            Message::ToggleFilmstrip => {
+                self.menu = false;
+                self.filmstrip = !self.filmstrip;
+                self.follow_filmstrip()
+            }
+            Message::Thumb(done) => {
+                let thumb = match done.pixels {
+                    Some((w, h, rgba)) => Thumb::Ready(image::Handle::from_rgba(w, h, rgba)),
+                    None => Thumb::None,
+                };
+                self.thumbs.insert(done.path, thumb);
+                // Keep the thumbnails of pictures far away from piling up.
+                if self.thumbs.len() > 400 {
+                    let near: HashSet<&PathBuf> = self
+                        .list
+                        .iter()
+                        .skip(self.index.saturating_sub(panels::REACH))
+                        .take(2 * panels::REACH + 1)
+                        .map(|e| &e.path)
+                        .collect();
+                    let near: HashSet<PathBuf> = near.into_iter().cloned().collect();
+                    self.thumbs.retain(|p, _| near.contains(p));
+                }
+                Task::none()
+            }
+            Message::Jump(i) => {
+                let moved = self.show(i);
+                if self.slideshow.is_some() {
+                    return Task::batch([moved, self.slide_timer(self.slide_seconds())]);
+                }
+                moved
+            }
+            Message::Slideshow => {
+                self.menu = false;
+                if self.list.is_empty() {
+                    return Task::none();
+                }
+                self.slideshow = Some(Slideshow { seconds: 5, paused: false, generation: 0, hint: true });
+                self.card = None;
+                self.notice = None;
+                let full = self.set_fullscreen(true);
+                let timer = self.slide_timer(self.slide_seconds());
+                Task::batch([full, timer, self.slide_hint()])
+            }
+            Message::SlideTick(generation) => {
+                let Some(show) = self.slideshow else { return Task::none() };
+                if show.generation != generation || show.paused {
+                    return Task::none();
+                }
+                // Round again from the start at the end.
+                let next = if self.index + 1 < self.list.len() { self.index + 1 } else { 0 };
+                let moved = self.show(next);
+                let timer = self.slide_timer(self.slide_seconds());
+                Task::batch([moved, timer])
+            }
+            Message::SlideHint(generation) => {
+                if let Some(show) = self.slideshow.as_mut()
+                    && show.generation == generation
+                    && !show.paused
+                {
+                    show.hint = false;
+                }
+                Task::none()
+            }
+            Message::Space | Message::NoticeTimeout(_) => Task::none(),
             Message::NotYet(what) => {
                 self.notice = Some(Notice::good(format!("{what} isn't built yet.")));
                 Task::none()
@@ -627,12 +974,38 @@ impl App {
         if let Some(picked) = self.choosing_fit {
             layers = layers.push(view_fit_choice(picked));
         }
+        if let (Some(card), Some(entry)) = (self.card, self.current()) {
+            layers = layers.push(match card {
+                Card::OpenWith => panels::open_with(&entry.name, self.apps.as_ref()),
+                Card::Properties => {
+                    let ready = match &self.shown {
+                        Shown::Ready(l) => Some(l),
+                        _ => None,
+                    };
+                    let facts = panels::Facts {
+                        entry,
+                        pixels: ready.map(|l| l.stated_size.unwrap_or((l.width, l.height))),
+                        animated: ready.filter(|l| l.frames.len() > 1).map(|l| l.frames.len()),
+                        profile: ready.and_then(|l| l.profile.as_deref()),
+                    };
+                    let details = self.details.as_ref().filter(|(p, _)| *p == entry.path).map(|(_, d)| d);
+                    panels::properties(facts, details)
+                }
+            });
+        }
+        if let Some(show) = self.slideshow.filter(|s| s.hint || s.paused) {
+            layers = layers.push(view_slide_hint(show, self.index, self.list.len()));
+        }
         if self.fullscreen {
             return layers.into();
         }
         let middle: Element<'_, Message> =
             if self.editing { row![self.view_panel(), layers].into() } else { layers.into() };
-        column![self.view_toolbar(), middle, self.view_status()].into()
+        let mut page = column![self.view_toolbar(), middle];
+        if self.filmstrip {
+            page = page.push(panels::filmstrip(&self.list, self.index, &self.thumbs));
+        }
+        page.push(self.view_status()).into()
     }
 
     fn view_toolbar(&self) -> Element<'_, Message> {
@@ -737,7 +1110,9 @@ impl App {
             .align_y(Alignment::Center);
             button(line).padding([8, 12]).width(Length::Fill).style(ui::quiet).on_press_maybe(message)
         };
+        let has_entry = self.current().is_some();
         let items = column![
+            entry("folder", "Open\u{2026}", "Ctrl+O", Some(Message::OpenDialog), true),
             entry("copy", "Copy", "Ctrl+C", has_picture.then_some(Message::Copy), true),
             entry(
                 "wallpaper",
@@ -747,9 +1122,16 @@ impl App {
                 true
             ),
             entry("trash", "Move to Trash", "Delete", self.current().is_some().then_some(Message::Trash), true),
-            entry("open-with", "Open With\u{2026}", "", Some(Message::NotYet("Open With")), false),
-            entry("slideshow", "Slideshow", "", Some(Message::NotYet("Slideshow")), false),
-            entry("properties", "Properties", "", Some(Message::NotYet("Properties")), false),
+            entry("open-with", "Open With\u{2026}", "", has_entry.then_some(Message::OpenWith), true),
+            entry("slideshow", "Slideshow", "F5", has_entry.then_some(Message::Slideshow), true),
+            entry(
+                "filmstrip",
+                if self.filmstrip { "Hide Filmstrip" } else { "Show Filmstrip" },
+                "T",
+                has_entry.then_some(Message::ToggleFilmstrip),
+                true
+            ),
+            entry("properties", "Properties", "Alt+Enter", has_entry.then_some(Message::Properties), true),
         ]
         .spacing(2)
         .width(250);
@@ -761,8 +1143,12 @@ impl App {
         let l = look::look();
         let body: Element<'_, Message> = match &self.shown {
             Shown::Nothing => {
-                let why = self.problem.clone().unwrap_or_else(|| "Open a picture from Strider to see it here.".into());
-                message(why, l.muted)
+                let why = self.problem.clone().unwrap_or_else(|| "Open a picture to see it here, or open one from Strider.".into());
+                let open = button(text("Open a Picture\u{2026}").size(16)).padding([10, 18]).style(ui::outlined).on_press(Message::OpenDialog);
+                container(column![text(why).size(15).color(l.muted).align_x(Alignment::Center), open].spacing(18).align_x(Alignment::Center))
+                    .padding(24)
+                    .center(Length::Fill)
+                    .into()
             }
             Shown::Loading => message("Opening\u{2026}".into(), l.muted),
             Shown::Failed(why) => message(why.clone(), l.bad),
@@ -856,8 +1242,16 @@ impl App {
             keyboard::Event::KeyPressed { key, modifiers, .. } => key_message(&key, modifiers),
             _ => None,
         });
+        // The folder is looked at every two seconds while there is one, so
+        // pictures added, removed or changed elsewhere show up.
+        let watch = if self.source == Source::Nothing {
+            Subscription::none()
+        } else {
+            iced::time::every(Duration::from_secs(2)).map(|_| Message::CheckFolder)
+        };
         Subscription::batch([
             keys,
+            watch,
             window::resize_events().map(|(_, size)| Message::Resized(size)),
             window::close_events().map(|_| Message::Closed),
         ])
@@ -893,10 +1287,69 @@ fn view_fit_choice<'a>(picked: usize) -> Element<'a, Message> {
     container(card).center(Length::Fill).into()
 }
 
+/// Open With's list without Westlight itself (it is already open) and
+/// without the same name twice (a browser installed both from the archive
+/// and as a Flatpak, say): the first of each name is kept.
+fn tidy_apps(mut found: open_with::ForType) -> open_with::ForType {
+    let ours = |a: &open_with::App| a.id == format!("{APP_ID}.desktop");
+    if found.default.as_ref().is_some_and(ours) {
+        found.default = None;
+    }
+    let mut seen: HashSet<String> = found.default.iter().map(|a| a.name.clone()).collect();
+    found.others.retain(|a| !ours(a) && seen.insert(a.name.clone()));
+    found
+}
+
+/// The slideshow's state and keys, over the bottom of the picture.
+fn view_slide_hint<'a>(show: Slideshow, index: usize, count: usize) -> Element<'a, Message> {
+    let state = if show.paused { "Paused" } else { "Slideshow" };
+    let words = format!(
+        "{state} \u{b7} {} of {count} \u{b7} {} s each \u{b7} Space {} \u{b7} + and \u{2212} change the time \u{b7} Esc stops",
+        index + 1,
+        show.seconds,
+        if show.paused { "plays" } else { "pauses" }
+    );
+    let chip = container(text(words).size(14)).padding([8, 14]).style(ui::card);
+    container(chip).padding(24).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::End).into()
+}
+
+/// The Open dialog: the desktop's file chooser (zenity), as Settings uses.
+async fn choose_picture(start: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let mut cmd = tokio::process::Command::new("zenity");
+    cmd.args([
+        "--file-selection",
+        "--title=Open a Picture",
+        "--file-filter=Pictures | *.jpg *.jpeg *.jpe *.jfif *.png *.webp *.gif *.bmp *.tif *.tiff *.svg *.svgz *.JPG *.JPEG *.PNG *.WEBP *.GIF *.BMP *.TIF *.TIFF *.SVG",
+        "--file-filter=All files | *",
+    ]);
+    let start = start.or_else(|| {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        Some(if home.join("Pictures").is_dir() { home.join("Pictures") } else { home })
+    });
+    if let Some(dir) = start {
+        cmd.arg(format!("--filename={}/", dir.display()));
+    }
+    let out = match cmd.output().await {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("The file chooser (zenity) isn't installed, so a picture can't be chosen here.".into());
+        }
+        Err(e) => return Err(format!("The file chooser couldn't be opened: {e}")),
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)))
+}
+
 fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
     use keyboard::key::Named;
     Some(match key.as_ref() {
-        keyboard::Key::Named(Named::ArrowRight | Named::ArrowDown | Named::PageDown | Named::Space) => Message::Next,
+        keyboard::Key::Named(Named::Enter) if modifiers.alt() => Message::Properties,
+        keyboard::Key::Named(Named::Space) => Message::Space,
+        keyboard::Key::Named(Named::F5) => Message::Slideshow,
+        keyboard::Key::Named(Named::ArrowRight | Named::ArrowDown | Named::PageDown) => Message::Next,
         keyboard::Key::Named(Named::ArrowLeft | Named::ArrowUp | Named::PageUp | Named::Backspace) => Message::Previous,
         keyboard::Key::Named(Named::Home) => Message::First,
         keyboard::Key::Named(Named::End) => Message::Last,
@@ -907,6 +1360,7 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
         keyboard::Key::Character(c) if modifiers.command() => match c {
             "q" | "w" => Message::Quit,
             "c" => Message::Copy,
+            "o" => Message::OpenDialog,
             "z" => Message::Undo,
             "0" => Message::Fit,
             "=" | "+" => Message::ZoomIn,
@@ -920,6 +1374,7 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
             "1" => Message::Actual,
             "f" => Message::ToggleFullscreen,
             "e" => Message::ToggleEdit,
+            "t" => Message::ToggleFilmstrip,
             _ => return None,
         },
         _ => return None,
@@ -927,7 +1382,7 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
 }
 
 /// "2.3 MB": decimal units, as Strider shows them.
-fn size_text(bytes: u64) -> String {
+pub(crate) fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if bytes < 1000 {
         return if bytes == 1 { "1 byte".into() } else { format!("{bytes} bytes") };
@@ -1001,41 +1456,17 @@ fn main() -> iced::Result {
 mod tests {
     use super::*;
 
-    fn folder(names: &[&str]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("westlight-args-{}-{}", std::process::id(), names.len()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in names {
-            std::fs::write(dir.join(name), b"x").unwrap();
-        }
-        dir
-    }
-
     #[test]
-    fn opening_one_picture_lists_its_folder_and_starts_at_it() {
-        let dir = folder(&["b.png", "a.jpg", "c10.gif", "c9.gif", "readme.txt"]);
-        let (list, index, problem) = from_arguments(&[dir.join("c9.gif")]);
-        let names: Vec<&str> = list.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["a.jpg", "b.png", "c9.gif", "c10.gif"]);
-        assert_eq!(index, 2);
-        assert!(problem.is_none());
-    }
-
-    #[test]
-    fn several_pictures_are_kept_in_the_order_given() {
-        let dir = folder(&["one.png", "two.png", "x.txt"]);
-        let (list, index, _) = from_arguments(&[dir.join("two.png"), dir.join("x.txt"), dir.join("one.png")]);
-        let names: Vec<&str> = list.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["two.png", "one.png"]);
-        assert_eq!(index, 0);
-    }
-
-    #[test]
-    fn a_file_that_isnt_a_picture_says_so() {
-        let dir = folder(&["notes.txt"]);
-        let (list, _, problem) = from_arguments(&[dir.join("notes.txt")]);
-        assert!(list.is_empty());
-        assert!(problem.unwrap().contains("notes.txt"));
+    fn open_with_leaves_out_westlight_and_repeated_names() {
+        let app = |id: &str, name: &str| open_with::App { id: id.into(), name: name.into(), icon: Vec::new() };
+        let found = open_with::ForType {
+            default: Some(app("org.fellowship.Westlight.desktop", "Westlight")),
+            others: vec![app("gimp.desktop", "GIMP"), app("chrome.desktop", "Chrome"), app("com.google.Chrome.desktop", "Chrome")],
+        };
+        let tidy = tidy_apps(found);
+        assert!(tidy.default.is_none());
+        let names: Vec<&str> = tidy.others.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["GIMP", "Chrome"]);
     }
 
     #[test]

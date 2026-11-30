@@ -17,8 +17,12 @@ freedesktop-trash.workspace = true
 fellowship-ipc = { workspace = true, optional = true }
 fellowship-theme = { workspace = true, optional = true }
 iced = { version = "0.14", features = ["image", "svg", "tokio"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "time", "process"] }
 serde_json.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+freedesktop-thumbnails.workspace = true
+open-with.workspace = true
+strider-view.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
