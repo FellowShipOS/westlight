@@ -113,6 +113,8 @@ struct App {
     editing: bool,
     /// The ⋮ menu is open.
     menu: bool,
+    /// The entry the keyboard is on, when the menu was opened with F10.
+    menu_pick: Option<usize>,
     /// The wallpaper choice is open, with this fit picked (arrows move it,
     /// Enter takes it).
     choosing_fit: Option<usize>,
@@ -218,6 +220,8 @@ enum Message {
     Thumb(freedesktop_thumbnails::Done),
     Jump(usize),
     Slideshow,
+    /// F10: open or close the ⋮ menu from the keyboard.
+    MenuKey,
     NoticeTimeout(u64),
     SlideTick(u64),
     SlideHint(u64),
@@ -274,6 +278,7 @@ impl App {
             choosing_fit: None,
             editing: false,
             menu: false,
+            menu_pick: None,
             source,
             listing: false,
             card: None,
@@ -549,6 +554,45 @@ impl App {
         if matches!(message, Message::Space) {
             return self.update(Message::Next);
         }
+        // While the menu is open from the keyboard, the arrows and Enter
+        // are its; anything chosen closes it.
+        if self.menu {
+            let entries = self.menu_entries();
+            let usable: Vec<usize> = (0..entries.len()).filter(|i| entries[*i].3.is_some()).collect();
+            match message {
+                Message::MenuKey => {
+                    self.menu = false;
+                    self.menu_pick = None;
+                    return Task::none();
+                }
+                Message::Next | Message::Previous if !usable.is_empty() => {
+                    let at = self.menu_pick.and_then(|p| usable.iter().position(|u| *u == p));
+                    let next = match (message, at) {
+                        (Message::Next, Some(a)) => usable[(a + 1) % usable.len()],
+                        (Message::Previous, Some(a)) => usable[(a + usable.len() - 1) % usable.len()],
+                        (Message::Previous, None) => usable[usable.len() - 1],
+                        _ => usable[0],
+                    };
+                    self.menu_pick = Some(next);
+                    return Task::none();
+                }
+                Message::Enter | Message::Space => {
+                    let chosen = self.menu_pick.and_then(|p| entries.into_iter().nth(p)).and_then(|e| e.3);
+                    self.menu = false;
+                    self.menu_pick = None;
+                    return match chosen {
+                        Some(m) => self.step(m),
+                        None => Task::none(),
+                    };
+                }
+                _ => {}
+            }
+        } else if matches!(message, Message::MenuKey) {
+            self.menu = true;
+            let entries = self.menu_entries();
+            self.menu_pick = (0..entries.len()).find(|i| entries[*i].3.is_some());
+            return Task::none();
+        }
         // While the wallpaper choice is open, the arrows and Enter are its.
         if let Some(picked) = self.choosing_fit {
             let last = WallpaperFit::ALL.len() - 1;
@@ -625,6 +669,7 @@ impl App {
                 self.set_fullscreen(false)
             }
             Message::Escape if self.menu => {
+                self.menu_pick = None;
                 self.menu = false;
                 Task::none()
             }
@@ -721,6 +766,7 @@ impl App {
             }
             Message::ToggleMenu => {
                 self.menu = !self.menu;
+                self.menu_pick = None;
                 Task::none()
             }
             Message::Browse => {
@@ -886,7 +932,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Space | Message::NoticeTimeout(_) => Task::none(),
+            Message::Space | Message::NoticeTimeout(_) | Message::MenuKey => Task::none(),
             Message::NotYet(what) => {
                 self.notice = Some(Notice::good(format!("{what} isn't built yet.")));
                 Task::none()
@@ -1095,46 +1141,46 @@ impl App {
     }
 
     /// The ⋮ menu, under its button.
-    fn view_menu(&self) -> Element<'_, Message> {
+    /// The ⋮ menu's entries: icon, words, keys, and what choosing it does
+    /// (`None` when it can't be chosen now).
+    fn menu_entries(&self) -> Vec<(&'static str, &'static str, &'static str, Option<Message>)> {
         let has_picture = matches!(self.shown, Shown::Ready(_));
-        let entry = |icon: &'static str, words: &'static str, keys: &'static str, message: Option<Message>, built: bool| {
-            let l = look::look();
-            let colour = if !built { l.muted } else { ui::ink(message.is_some()) };
-            let line = row![
-                ui::icon(icon, 18.0, colour),
-                text(words).size(15).color(colour),
-                space::horizontal(),
-                text(keys).size(13).color(l.muted),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center);
-            button(line).padding([8, 12]).width(Length::Fill).style(ui::quiet).on_press_maybe(message)
-        };
         let has_entry = self.current().is_some();
-        let items = column![
-            entry("folder", "Open\u{2026}", "Ctrl+O", Some(Message::OpenDialog), true),
-            entry("copy", "Copy", "Ctrl+C", has_picture.then_some(Message::Copy), true),
-            entry(
-                "wallpaper",
-                "Set as Wallpaper\u{2026}",
-                "",
-                (has_picture && actions::CAN_SET_WALLPAPER).then_some(Message::ChooseFit),
-                true
-            ),
-            entry("trash", "Move to Trash", "Delete", self.current().is_some().then_some(Message::Trash), true),
-            entry("open-with", "Open With\u{2026}", "", has_entry.then_some(Message::OpenWith), true),
-            entry("slideshow", "Slideshow", "F5", has_entry.then_some(Message::Slideshow), true),
-            entry(
+        vec![
+            ("folder", "Open\u{2026}", "Ctrl+O", Some(Message::OpenDialog)),
+            ("copy", "Copy", "Ctrl+C", has_picture.then_some(Message::Copy)),
+            ("wallpaper", "Set as Wallpaper\u{2026}", "", (has_picture && actions::CAN_SET_WALLPAPER).then_some(Message::ChooseFit)),
+            ("trash", "Move to Trash", "Delete", has_entry.then_some(Message::Trash)),
+            ("open-with", "Open With\u{2026}", "", has_entry.then_some(Message::OpenWith)),
+            ("slideshow", "Slideshow", "F5", has_entry.then_some(Message::Slideshow)),
+            (
                 "filmstrip",
                 if self.filmstrip { "Hide Filmstrip" } else { "Show Filmstrip" },
                 "T",
                 has_entry.then_some(Message::ToggleFilmstrip),
-                true
             ),
-            entry("properties", "Properties", "Alt+Enter", has_entry.then_some(Message::Properties), true),
+            ("properties", "Properties", "Alt+Enter", has_entry.then_some(Message::Properties)),
         ]
-        .spacing(2)
-        .width(250);
+    }
+
+    /// The ⋮ menu, under its button. Opened with F10, the arrows move the
+    /// highlight and Enter chooses.
+    fn view_menu(&self) -> Element<'_, Message> {
+        let l = look::look();
+        let mut items = column![].spacing(2).width(250);
+        for (i, (icon, words, keys, message)) in self.menu_entries().into_iter().enumerate() {
+            let colour = ui::ink(message.is_some());
+            let line = row![
+                ui::icon(icon, 18.0, if self.menu_pick == Some(i) { l.accent_text } else { colour }),
+                text(words).size(15).color(if self.menu_pick == Some(i) { l.accent_text } else { colour }),
+                space::horizontal(),
+                text(keys).size(13).color(if self.menu_pick == Some(i) { l.accent_text } else { l.muted }),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            let style = if self.menu_pick == Some(i) { ui::gold } else { ui::quiet };
+            items = items.push(button(line).padding([8, 12]).width(Length::Fill).style(style).on_press_maybe(message));
+        }
         let card = container(items).padding(6).style(ui::card);
         container(card).padding([6, 14]).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).into()
     }
@@ -1349,6 +1395,7 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
         keyboard::Key::Named(Named::Enter) if modifiers.alt() => Message::Properties,
         keyboard::Key::Named(Named::Space) => Message::Space,
         keyboard::Key::Named(Named::F5) => Message::Slideshow,
+        keyboard::Key::Named(Named::F10 | Named::ContextMenu) => Message::MenuKey,
         keyboard::Key::Named(Named::ArrowRight | Named::ArrowDown | Named::PageDown) => Message::Next,
         keyboard::Key::Named(Named::ArrowLeft | Named::ArrowUp | Named::PageUp | Named::Backspace) => Message::Previous,
         keyboard::Key::Named(Named::Home) => Message::First,
