@@ -1,8 +1,8 @@
 # Westlight: image viewer and editor specification
 
-**Draft specification, revision 2 · November 30, 2026**
+**Draft specification, revision 3 · November 30, 2026**
 
-Westlight is a lightweight desktop image viewer with the everyday editing tools needed to crop, mirror, resize, and convert photos, plus optional smart erase. All viewing and editing, including smart erase with the local backend, must work offline without an account. Cloud AI is an explicit opt-in.
+Westlight is a lightweight desktop image viewer with the everyday editing tools needed to crop, straighten, mirror, resize, adjust, annotate and convert photos, plus optional smart erase and Ask AI. All viewing and editing, including smart erase with the local backend, must work offline without an account. Cloud AI is an explicit opt-in.
 
 This revision records Chris's decisions of November 30, 2026. Those decisions **authorize planning, not implementation**. No code, packages, or image changes are authorized until Chris approves the Phase 0 outcome.
 
@@ -19,6 +19,7 @@ This revision records Chris's decisions of November 30, 2026. Those decisions **
 | AI output size | Every adapter's contract declares its sizing. Westlight defines crop, scaling, alignment, and compositing, and flags results that lost source detail |
 | Metadata | Explicit per save path. EXIF and GPS are handled separately from orientation and colour profiles. Removing everything to simplify release one is not acceptable |
 | Default viewer | Westlight replaces Ristretto only after a demonstrated feature coverage check (see "Replacing the current viewer") |
+| Panel additions | From Chris's mockup, **Light and color**, **Straighten**, **Annotate** and **Ask AI** join the plan (Chris, 2026-11-30). Annotate means marks and text on a picture, not a painting program; Ask AI goes through the system AI service |
 
 # Progress
 
@@ -40,11 +41,10 @@ before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
 
 Everything in the Edit panel, Save copy and its menu, and the ⋮ menu's
 Open With, Slideshow and Properties are on screen but not built: they are
-drawn dimmer and say so when chosen. Four of the panel's entries come from
-the mockup and are not in this spec yet, and need Chris's decision before
-they are planned: **Light and color** (a later candidate here), **Straighten**
-(not in the spec), **Annotate** (the spec leaves painting tools out), and
-**Ask AI** (the system AI plan's describe-and-ask feature, later).
+drawn dimmer and say so when chosen. Four of the panel's entries came from
+the mockup rather than this spec (Light and color, Straighten, Annotate, Ask
+AI); Chris added them to the plan the same day, and they are specified
+below.
 
 Still to do in Phase 1: the Strider handoff (Strider passing its list and
 selection), new and removed files while open, open with, slideshow,
@@ -62,9 +62,11 @@ A user should be able to open a photo, make a small edit, and save it (as a copy
 Westlight should:
 
 - Open files and browse neighbouring images in the same order Strider shows them.
-- Make crop, rotate, mirror, resize, and format conversion easy to find.
+- Make crop, rotate, straighten, mirror, resize, light and colour, and format conversion easy to find.
+- Let a person mark up a picture (arrows, shapes, text) without a drawing program.
 - Never lose an original: copies by default; replacement keeps a recoverable original.
 - Offer smart erase in the same editing workflow, working offline by default.
+- Answer questions about a picture (Ask AI) through the system AI service, local by default, without changing anything.
 - Keep cloud AI configuration out of ordinary viewing and editing.
 
 Success means common edits take only a few clear actions and the app stays fully useful with networking disabled.
@@ -73,11 +75,13 @@ Success means common edits take only a few clear actions and the app stays fully
 
 | Release | Included |
 | --- | --- |
-| First usable release (viewer + local editor) | Folder browsing in Strider order, viewing, zoom, fullscreen, slideshow, filmstrip; trash, copy, open with, wallpaper; crop, rotate, flip, resize; lossless JPEG rotate and flip; export; Save copy and Replace original with recovery; undo and redo; defined metadata handling |
+| First usable release (viewer + local editor) | Folder browsing in Strider order, viewing, zoom, fullscreen, slideshow, filmstrip; trash, copy, open with, wallpaper; crop, rotate, straighten, flip, resize; lossless JPEG rotate and flip; export; Save copy and Replace original with recovery; undo and redo; defined metadata handling |
+| Adjust and annotate release | Light and color; Annotate |
 | Smart erase release | Brush selection, local inpainting backend (default), optional cloud backend, progress and cancellation, before and after comparison, accept or discard |
-| Later candidates | Batch conversion, more input and output formats, basic exposure and colour controls, background removal, AI describe and question features through the system AI service |
+| Ask AI | Describe the picture, read its text, answer questions, through the system AI service; released when that service's phase 1 is |
+| Later candidates | Batch conversion, more input and output formats, automatic straighten and automatic light, background removal, redaction (blurring or pixelating an area), keeping annotations editable after saving |
 
-The first release does not include a photo catalogue, facial recognition, cloud synchronization, RAW development, painting tools, layers, video editing, or unrestricted AI image generation.
+Westlight does not include a photo catalogue, facial recognition, cloud synchronization, RAW development, free painting (brushes, fills, clone tools), layers beyond annotation marks, video editing, or unrestricted AI image generation.
 
 # Primary workflows
 
@@ -114,10 +118,10 @@ A single main window with a central canvas, a compact toolbar, and controls show
 
 | Area | Contents |
 | --- | --- |
-| Toolbar | Open, previous and next, zoom, crop, rotate, flip, resize, smart erase, undo and redo, Save copy; a menu with Replace original, Move to trash, Copy, Open with, Set as wallpaper, Slideshow, Properties |
-| Image canvas | Photo, crop handles, or erase selection overlay |
-| Tool panel | Active tool settings with Apply and Cancel |
-| Status area | Filename, position in list (for example 12 of 340), pixel dimensions, zoom, unsaved indicator, and a lossless indicator when only lossless edits are pending |
+| Toolbar | Browse, previous and next; Fit (a gold pill while fitted), zoom out, zoom percent, zoom in; Edit (gold while the panel is open), fullscreen, and a ⋮ menu with Copy, Set as Wallpaper, Move to Trash, Open With, Slideshow, Properties (Chris's mockup, 2026-11-30) |
+| Edit image panel | Transform: Rotate left, Rotate right, Flip, Crop, Resize. Adjust: Light and color, Straighten. Tools: Smart erase, Annotate, Ask AI (with a badge saying Local or Cloud). Undo and Redo at its foot. A chosen tool shows its settings in the panel with Apply and Cancel |
+| Image canvas | Photo, crop handles, straighten grid and line, annotation marks, or erase selection overlay |
+| Status area | Position in list (for example 12 of 340), pixel dimensions, type, the change count ("No changes"), a lossless indicator when only lossless edits are pending, and Save copy with a menu holding Replace original |
 | Optional filmstrip | Neighbouring images, loaded incrementally |
 
 Smart erase is always visible. With no backend usable, it says why (for example, the local model is not installed) and how to fix it, following the desktop's "show everything, hide nothing" rule. No setup is required on first launch.
@@ -165,10 +169,55 @@ When the only pending edits on a JPEG are 90 degree rotations and flips, saving 
 
 - **Perfect:** dimensions are multiples of the JPEG block size (8 or 16 pixels, depending on chroma subsampling), so the transform is exact.
 - **Needs trimming:** otherwise, a lossless transform must drop the partial edge blocks, losing up to 15 pixels on one or two edges. Before saving, Westlight says exactly how many pixels will be trimmed from which edges and offers: Trim (lossless), Recompress (keeps every pixel, slight quality loss), or Cancel.
-- **Needs recompression:** any other edit (crop to an arbitrary rectangle, resize, erase), format conversion, or a progressive or unusual JPEG the transform cannot handle. The save dialog states "This will re-encode the image" and shows the quality setting.
+- **Needs recompression:** any other edit (crop to an arbitrary rectangle, straighten, resize, light and color, annotate, erase), format conversion, or a progressive or unusual JPEG the transform cannot handle. The save dialog states "This will re-encode the image" and shows the quality setting.
 - Lossless crop to block boundaries is a later candidate, not release one.
 
 The status area shows a lossless indicator while only lossless edits are pending, so the user knows before opening the save dialog. Orientation after a lossless transform is normalized (tag set to 1) and the embedded thumbnail regenerated or removed.
+
+## Straighten
+
+Turns the picture by a small angle so a horizon or an upright is level.
+
+- Angle from −45° to +45°, set with a slider in 0.1° steps, by typing it, or with the arrow keys (0.1°; with Shift, 1°).
+- **Draw along a line:** drag along something that should be level or upright; Westlight sets the angle that makes it so (whichever of level or upright is nearer).
+- A grid is drawn over the picture while the tool is open.
+- **Crop:** by default the result is cropped to the largest rectangle inside the turned picture that keeps the original aspect ratio, so no empty corners appear; a choice keeps the largest rectangle of any shape. The resulting pixel size is shown before Apply.
+- Resampling is high quality (Lanczos or bicubic, chosen in Phase 0) from the full-resolution operation sequence, once, not compounded on repeated adjustment: changing the angle again replaces the earlier straighten step rather than stacking a second one.
+- In the operation order, straighten comes before crop, so a later crop is drawn on the straightened picture.
+- Always re-encodes when saved; the lossless indicator goes off.
+
+## Light and color
+
+One adjustment step with six controls, each a slider centred on zero with a reset on double-click, and Reset all:
+
+| Control | Effect |
+| --- | --- |
+| Exposure | Overall brightness, in stops, applied in linear light |
+| Contrast | Spread of tones about the middle |
+| Highlights | Brings bright areas down or up without moving the rest much |
+| Shadows | Lifts or deepens dark areas without moving the rest much |
+| Saturation | Colour strength, protecting skin tones and already strong colours from clipping |
+| Warmth | Cooler (blue) to warmer (amber) white balance |
+
+- A small brightness histogram is shown above the sliders.
+- **Before and after:** holding a compare button (or the backslash key) shows the picture without this adjustment, at the same zoom and position.
+- The preview updates live on the reduced display copy; Apply computes at full resolution off the window's thread and adds one undo step. Reopening Light and color while it is the last step edits the same values instead of stacking another adjustment.
+- Arithmetic is floating point (at least 16 bits a channel) and rounded once at export, so gradients don't band.
+- Colour profiles: adjustments run in the working colour space Phase 0 chooses for colour handling; a picture whose profile Westlight can't work in says, before Apply, that it will be converted.
+- All sliders at zero leaves every pixel unchanged.
+- Automatic light and colour is a later candidate.
+
+## Annotate
+
+Marks and words on a picture: what a person needs to point something out, not a painting program.
+
+- **Marks:** arrow, line, rectangle, ellipse, freehand pen, highlighter (wide and see-through), and text.
+- **Style:** eight colours chosen to read on light and dark photos plus a custom colour; three stroke widths; text in three sizes in the desktop's interface font, with an optional backing box for legibility.
+- Each mark stays an object while Annotate is open: select it to move, resize, recolour or delete it (Delete key); arrows move it, Shift moves further. Undo and Redo inside the tool step through marks.
+- **Done** draws the marks into the picture as one undo step; Cancel discards them. Sizes are kept in picture pixels, chosen to look the size they were drawn at the zoom used, so they come out the same at full resolution.
+- Marks are drawn antialiased from the full-resolution sequence at export.
+- Annotations are not kept editable after saving in this version (no sidecar or project file); keeping them editable is a later candidate.
+- The highlighter is not redaction: it is see-through. Hiding something properly (blur or pixelate) is a later candidate, and the tool doesn't suggest otherwise.
 
 # Formats
 
@@ -251,7 +300,7 @@ Each candidate is scored on:
 | Packaging | Runtime (ONNX Runtime or similar from Rust), weights size, whether it fits the apt feed, Debian availability of the runtime |
 | Performance | Time and peak memory for 1, 12, and 48 megapixel photos with small and large masks, on the reference Dell (CPU only) and one machine with a GPU |
 
-The evaluation report is a Phase 3 deliverable and Chris chooses from it.
+The evaluation report is a Phase 4 deliverable and Chris chooses from it.
 
 ## Relationship to the system AI service
 
@@ -260,7 +309,34 @@ The FellowshipOS system AI plan says AI configuration and credentials are not du
 - In FellowshipOS with the system AI service installed, Westlight's cloud backend uses the service's connection, provider choice, disclosure settings, and Component switch. Westlight does not store its own cloud key.
 - Standalone, Westlight has its own minimal cloud settings, with the key in the OS credential store.
 - The local inpainting backend runs in-process or in a Westlight worker in both cases; it needs no service and no permission grants because it touches only in-memory pixels Westlight already has.
-- Describe-image and question features are later candidates that go through the system AI service only.
+- Ask AI (below) goes through the system AI service only; Westlight has no model, key or provider setting of its own for it.
+
+# Ask AI
+
+Questions about the picture shown: describe it, read the text in it, or ask anything about it. This is the system AI plan's first Westlight feature (its "Westlight: start with describing a selected image, extracting visible text, and answering questions about it").
+
+## Behaviour
+
+- Ask AI opens in the Edit image panel: suggested questions ("Describe this picture", "Read the text in it") and a box for a question of one's own. Answers are text, selectable and copyable; text read from the picture has its own Copy.
+- **Read-only:** Ask AI never changes the picture, the file, or anything else. Nothing it answers can start an edit in this version.
+- The badge beside Ask AI says where answers come from: **Local**, or **Cloud** with the provider's name, from the system AI service's connection.
+- The conversation belongs to the picture shown. Moving to another picture or closing Westlight clears it; nothing is saved.
+- Cancel stops a question; a late answer to a cancelled or earlier picture is dropped.
+
+## What is sent
+
+- The picture as shown, with applied edits, scaled down to the provider's limit, as sRGB pixels with no metadata at all (no location, camera, or dates), and the question.
+- **Local provider:** nothing leaves the machine.
+- **Cloud provider:** the system AI service's disclosure rule applies. Before the first question about a picture, Westlight says the picture will be uploaded and to whom, and waits for a yes. The state shows Uploading while it goes.
+- Local failure never falls back to cloud.
+
+## When it can't
+
+Following "show everything", the Ask AI entry is always shown and explains itself when it can't work: the system AI service isn't installed (standalone, or not set up), it is switched off for Westlight in System Manager, the chosen model can't take pictures, or the service is busy or unreachable. Each message says what would fix it.
+
+## Trust
+
+Text in a picture is untrusted input; since Ask AI is read-only, it can at worst produce a wrong answer, never an action. Answers are shown as the model's words, not as facts Westlight checked.
 
 # AI backend contract
 
@@ -408,7 +484,7 @@ Replacement also requires: no regression in startup time against Ristretto on th
 
 | Scenario | Required result |
 | --- | --- |
-| Offline first launch | Open, browse, crop, flip, resize, export, and local smart erase (with the local package installed) work without login or networking |
+| Offline first launch | Open, browse, crop, straighten, flip, resize, light and color, annotate, export, and local smart erase (with the local package installed) work without login or networking |
 | Strider order | Launched from Strider in each sort mode and direction, next and previous match Strider's view exactly; with a search filter, only the filtered images |
 | Independent order | Opened from the command line, order matches Strider's remembered sort or its default natural order |
 | Orientation | Rotated EXIF fixtures display correctly and save upright with orientation 1 |
@@ -430,6 +506,10 @@ Replacement also requires: no regression in startup time against Ristretto on th
 | Stale AI result | A delayed response cannot overwrite a different image or newer revision |
 | AI error | Missing local model, missing credentials, rate limits, network loss, and invalid output leave local work intact; local failure never falls back to cloud |
 | Standalone build | Built without the `fellowship` feature, the app runs, saves, restores, and trashes on a stock Debian desktop |
+| Straighten | A fixture turned 3.0° is level within 0.1° after drawing along its horizon; the default crop keeps the aspect ratio and has no empty corners; changing the angle again doesn't resample twice |
+| Light and color | All sliders at zero leave pixels unchanged; each control moves a test chart the expected way; a gradient fixture shows no banding; Apply is one undo step and reopening edits the same values |
+| Annotate | Each mark lands where it was drawn at any zoom; marks stay editable until Done; Done is one undo step; export draws them at full resolution in the expected places |
+| Ask AI | With the service missing, switched off, or unable to take pictures, the entry says why; a local provider sends nothing off the machine; a cloud provider asks first and receives no metadata; the picture and file are unchanged; moving to another picture clears the conversation |
 | Accessibility | Core workflows can be completed by keyboard with visible focus |
 
 Deterministic fixtures for local operations; mock adapters for AI sizing, failures, and revisions; a small human-reviewed photo set for erase quality. Routine tests never make paid AI calls.
@@ -440,20 +520,23 @@ Estimates are for one developer working with an AI assistant at the pace of rece
 
 | Phase | Work | Estimate | Gate |
 | --- | --- | --- | --- |
-| 0. Planning and verification | Ristretto coverage check in the VM; Strider handoff design; shared crate plan; crate layout; Rewind interface draft aligned with the system AI and Rewind plan; library choices for decode, lossless JPEG, metadata, colour; reference hardware recorded | 1–1.5 weeks | Chris approves the plan, coverage table, and library choices |
-| 1. Viewer foundation | Shared crate extracted from Strider; open, decode, orientation, zoom, fullscreen, filmstrip, Strider order and handoff, slideshow, trash, copy, open with, wallpaper, properties; TIFF and SVG viewing | 3–4 weeks | Viewer half of the coverage table demonstrated in the VM |
-| 2. Local editor and saving | Crop, rotate, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4–6 weeks | Editing and saving acceptance rows pass; metadata table verified |
-| 3. Local AI evaluation | Run candidate models on the photo set and the Dell; licence and packaging review; written report | 2–3 weeks (can overlap Phase 2) | Chris chooses the local model and whether a local generative backend is pursued |
-| 4. Smart erase | Selection tools, adapter interface, region/scale/align/composite pipeline, local backend package, candidate review, detail notice | 3–4 weeks | AI acceptance rows pass with the local backend |
-| 5. Cloud backend | One cloud adapter, disclosure, credentials (system AI service or standalone), billing-safe retry | 1.5–2 weeks | Cloud rows pass with mocks; one supervised live test |
-| 6. Release and replacement | Packaging (Westlight and the optional local model package on the apt feed), accessibility, performance on the Dell, full coverage demonstration | 1.5–2 weeks | Chris approves replacing Ristretto |
+| 0. Planning and verification | Ristretto coverage check in the VM; Strider handoff design; shared crate plan; crate layout; Rewind interface draft aligned with the system AI and Rewind plan; library choices for decode, lossless JPEG, metadata, colour and resampling; working colour space; reference hardware recorded | 1–1.5 weeks | Chris approves the plan, coverage table, and library choices |
+| 1. Viewer foundation | Shared crates extracted from Strider; open, decode, orientation, zoom, fullscreen, filmstrip, Strider order and handoff, slideshow, trash, copy, open with, wallpaper, properties; TIFF and SVG viewing | 3–4 weeks (under way) | Viewer half of the coverage table demonstrated in the VM |
+| 2. Local editor and saving | Crop, rotate, straighten, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4.5–7 weeks | Editing and saving acceptance rows pass; metadata table verified |
+| 3. Adjust and annotate | Light and color (six controls, histogram, compare, full-resolution apply); Annotate (seven marks, objects until Done, text) | 5–7 weeks | Light and color and Annotate rows pass |
+| 4. Local AI evaluation | Run candidate inpainting models on the photo set and the Dell; licence and packaging review; written report | 2–3 weeks (can overlap Phases 2–3) | Chris chooses the local model and whether a local generative backend is pursued |
+| 5. Smart erase | Selection tools, adapter interface, region/scale/align/composite pipeline, local backend package, candidate review, detail notice | 3–4 weeks | AI acceptance rows pass with the local backend |
+| 6. Cloud backend | One cloud adapter, disclosure, credentials (system AI service or standalone), billing-safe retry | 1.5–2 weeks | Cloud rows pass with mocks; one supervised live test |
+| 7. Ask AI | The client for the system AI service, conversation in the panel, suggested questions, disclosure, the explanations when it can't work | 1.5–2.5 weeks, after the service's phase 1 | Ask AI row passes with a local provider and a mocked cloud one |
+| 8. Release and replacement | Packaging (Westlight and the optional local model package on the apt feed), accessibility, performance on the Dell, full coverage demonstration | 1.5–2 weeks | Chris approves replacing Ristretto |
 
-Total: roughly 16–22 working weeks, or 14–20 with Phase 3 overlapping Phase 2. The first usable viewer-and-editor (Phases 0–2) is about 8–11.5 weeks.
+Total: roughly 23–33 working weeks, or 21–30 with Phase 4 overlapping Phases 2–3. The first usable viewer-and-editor (Phases 0–2) is about 8.5–12.5 weeks; with Light and color and Annotate (to Phase 3), about 13.5–19.5.
 
 Dependencies outside Westlight:
 
 - **Rewind integration** depends on the Rewind service's Phase 2 (recovery engine). Until then Westlight ships with its own store, and the Rewind provider is added when the service's client interface is stable, estimated at about 1 week then.
-- **System AI service** integration for cloud credentials depends on that service's Phase 1. Until then the standalone cloud settings are used, or the cloud backend waits; Chris decides at Phase 5.
+- **System AI service** integration for cloud credentials depends on that service's Phase 1. Until then the standalone cloud settings are used, or the cloud backend waits; Chris decides at Phase 6.
+- **Ask AI** depends entirely on the system AI service's Phase 1, including its choice of a local model that can see pictures. Phase 7 waits for it; the rest of Westlight does not.
 
 # Open decisions
 
@@ -462,7 +545,10 @@ Chris should settle these before the relevant phase:
 - Default for "Keep location" on Save copy (Phase 2).
 - Whether Ristretto's print feature, if confirmed, must be matched before replacement (Phase 0).
 - Standalone recovery store retention and size budget (Phase 2).
-- Local model choice and whether to pursue a local generative backend (end of Phase 3).
-- Initial cloud provider and acceptable per-edit cost; whether cloud waits for the system AI service (Phase 5).
+- Local model choice and whether to pursue a local generative backend (end of Phase 4).
+- Initial cloud provider and acceptable per-edit cost; whether cloud waits for the system AI service (Phase 6).
+- Whether the six Light and color controls are the right set, and whether automatic light comes sooner (Phase 3).
+- Annotate's colours, and whether editable annotations (a sidecar file) are wanted before redaction (Phase 3).
+- Whether Ask AI should be offered in standalone Westlight at all, since it needs the system AI service (Phase 7).
 - HEIC and AVIF timing.
 - When Westlight moves to its own repository.
