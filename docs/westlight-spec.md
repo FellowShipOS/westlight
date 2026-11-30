@@ -34,8 +34,17 @@ before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
 | Move to Trash (Delete), into the shared freedesktop Trash with Undo (Ctrl+Z); the Trash code moved out of Strider into a shared crate | `crates/freedesktop-trash` |
 | Copy (Ctrl+C): the frame shown, as a PNG, through the compositor as Screenshot does | `crates/westlight/src/actions.rs` |
 | Set as Wallpaper with Fill, Fit or Centre (arrows and Enter work): a copy kept with the person's own wallpapers, the desktop's choice saved, the desktop told to reload. A photo with an orientation tag, or a type the desktop can't draw, goes in as an upright PNG | `crates/westlight/src/actions.rs` |
-| Desktop file (not installed in the image) | `crates/westlight/data` |
+| The look of Chris's mockup (2026-11-30): toolbar with Browse, previous and next, Fit as a gold pill, zoom percent, Edit, fullscreen and a ⋮ menu (Copy, Set as Wallpaper, Move to Trash, Open With, Slideshow, Properties); the Edit image panel (E); the picture in a margin with rounded corners; status bar with position, size, type and Save copy. Line icons drawn in the desktop's symbolic style. Browse opens the folder in the file manager | `crates/westlight/src/ui.rs` |
+| Desktop file and app icon, a sun setting behind a ridge (neither installed in the image) | `crates/westlight/data` |
 | Unit tests (core, ordering, zoom, arguments, keys) and a nested-session test with screenshots | `tests/westlight.sh` |
+
+Everything in the Edit panel, Save copy and its menu, and the ⋮ menu's
+Open With, Slideshow and Properties are on screen but not built: they are
+drawn dimmer and say so when chosen. Four of the panel's entries come from
+the mockup and are not in this spec yet, and need Chris's decision before
+they are planned: **Light and color** (a later candidate here), **Straighten**
+(not in the spec), **Annotate** (the spec leaves painting tools out), and
+**Ask AI** (the system AI plan's describe-and-ask feature, later).
 
 Still to do in Phase 1: the Strider handoff (Strider passing its list and
 selection), new and removed files while open, open with, slideshow,
