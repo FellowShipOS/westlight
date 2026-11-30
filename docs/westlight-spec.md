@@ -20,6 +20,27 @@ This revision records Chris's decisions of November 30, 2026. Those decisions **
 | Metadata | Explicit per save path. EXIF and GPS are handled separately from orientation and colour profiles. Removing everything to simplify release one is not acceptable |
 | Default viewer | Westlight replaces Ristretto only after a demonstrated feature coverage check (see "Replacing the current viewer") |
 
+# Progress
+
+**Phase 1 (viewer foundation) started on 2026-11-30**, at Chris's request,
+before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
+
+| Done | Where |
+| --- | --- |
+| `westlight-core`: picture types, folder listing in Strider's order (name, size, type, date; reversed; hidden files), decoding with orientation applied, size limits, animated GIF and WebP frames, SVG drawn with resvg | `crates/westlight-core` |
+| Strider's natural name order moved into a shared crate, so the two can't drift | `crates/natural-order` |
+| Strider's remembered sort for a folder read from its settings (rule 1), behind the `fellowship` feature; standalone builds use the default order | `crates/westlight/src/strider.rs` |
+| The window: open a picture, a folder, or several pictures; previous, next, first, last; fit, 100%, zoom steps, Ctrl+wheel zoom, drag to pan; fullscreen; animation playback; status bar; damaged and unknown files give a message and navigation carries on; decoding off the window's thread with the neighbours decoded ahead | `crates/westlight` |
+| Desktop file (not installed in the image) | `crates/westlight/data` |
+| Unit tests (core, ordering, zoom, arguments, keys) and a nested-session test with screenshots | `tests/westlight.sh` |
+
+Still to do in Phase 1: the Strider handoff (Strider passing its list and
+selection), new and removed files while open, trash, copy, open with, set as
+wallpaper, slideshow, filmstrip, properties, an Open dialog, the app icon,
+colour profiles, and timing on the Dell. Phase 0's coverage check against
+Ristretto is still owed. Westlight is not in the image, and Ristretto stays
+the default.
+
 # Product goals
 
 A user should be able to open a photo, make a small edit, and save it (as a copy or over the original, with a way back) without learning a painting application or importing a photo library.
