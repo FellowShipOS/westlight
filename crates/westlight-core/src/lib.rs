@@ -4,6 +4,7 @@
 //! into pixels the right way up.
 
 pub mod decode;
+pub mod details;
 pub mod format;
 pub mod order;
 

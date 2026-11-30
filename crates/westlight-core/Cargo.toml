@@ -9,6 +9,8 @@ edition.workspace = true
 natural-order.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 resvg = "0.45"
+kamadak-exif = "0.6"
+moxcms = "0.8"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }

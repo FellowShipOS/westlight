@@ -82,6 +82,9 @@ pub struct Opened {
     /// Whether the file's orientation tag turned it to show it upright, so
     /// a program that ignores the tag would show it the wrong way round.
     pub turned: bool,
+    /// The embedded colour profile's name, when there is one; its colours
+    /// have been converted to sRGB for the screen.
+    pub profile: Option<String>,
 }
 
 pub fn decode(path: &Path) -> Result<Opened, String> {
@@ -123,18 +126,70 @@ fn still(path: &Path) -> Result<Opened, String> {
         return Err(why);
     }
     let orientation = decoder.orientation().ok().filter(|o| *o != image::metadata::Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
     let mut image = DynamicImage::from_decoder(decoder).map_err(readable)?;
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
-    let rgba = image.into_rgba8();
-    let (width, height) = rgba.dimensions();
+    let (width, height) = (image.width(), image.height());
+    let mut rgba = image.into_rgba8().into_raw();
+    let mut note = None;
+    let profile = match icc.as_deref().map(to_srgb_profile) {
+        None => None,
+        Some(Ok(source)) => {
+            let name = profile_name(&source);
+            if let Err(why) = convert_to_srgb(&source, &name, &mut rgba) {
+                note = Some(why);
+            }
+            Some(name)
+        }
+        Some(Err(why)) => {
+            note = Some(why);
+            None
+        }
+    };
     Ok(Opened {
-        decoded: Decoded::Still(Picture { width, height, rgba: rgba.into_raw() }),
-        note: None,
+        decoded: Decoded::Still(Picture { width, height, rgba }),
+        note,
         stated_size: None,
         turned: orientation.is_some(),
+        profile,
     })
+}
+
+fn to_srgb_profile(icc: &[u8]) -> Result<moxcms::ColorProfile, String> {
+    moxcms::ColorProfile::new_from_slice(icc).map_err(|e| format!("The picture's colour profile couldn't be read ({e:?}); its colours may look off."))
+}
+
+/// A profile's name, as its description gives it.
+pub fn profile_name(profile: &moxcms::ColorProfile) -> String {
+    let text = match &profile.description {
+        Some(moxcms::ProfileText::PlainString(s)) => s.clone(),
+        Some(moxcms::ProfileText::Localizable(all)) => {
+            all.iter().find(|l| l.language == "en").or(all.first()).map(|l| l.value.clone()).unwrap_or_default()
+        }
+        Some(moxcms::ProfileText::Description(d)) => {
+            if d.unicode_string.is_empty() { d.ascii_string.clone() } else { d.unicode_string.clone() }
+        }
+        None => String::new(),
+    };
+    let text = text.trim_matches(char::from(0)).trim().to_string();
+    if text.is_empty() { "Unnamed profile".into() } else { text }
+}
+
+/// Convert pixels in a profile to sRGB, in place; sRGB itself is left alone.
+fn convert_to_srgb(source: &moxcms::ColorProfile, name: &str, rgba: &mut Vec<u8>) -> Result<(), String> {
+    if name.to_ascii_lowercase().contains("srgb") {
+        return Ok(());
+    }
+    let srgb = moxcms::ColorProfile::new_srgb();
+    let transform = source
+        .create_transform_8bit(moxcms::Layout::Rgba, &srgb, moxcms::Layout::Rgba, moxcms::TransformOptions::default())
+        .map_err(|e| format!("The colours of \u{201c}{name}\u{201d} couldn't be converted for the screen ({e:?}); they may look off."))?;
+    let mut out = vec![0u8; rgba.len()];
+    transform.transform(rgba, &mut out).map_err(|e| format!("The colours couldn't be converted for the screen ({e:?})."))?;
+    *rgba = out;
+    Ok(())
 }
 
 /// The frames of an animated GIF or WebP; `None` when it has only one.
@@ -171,7 +226,7 @@ fn animation(path: &Path, format: Format) -> Result<Option<Opened>, String> {
             Ok(frame) => frame,
             // A damaged later frame: play what came before it.
             Err(e) if !out.is_empty() => {
-                return Ok(Some(Opened { decoded: animated(out), note: Some(format!("Only the first frames could be read: {e}")), stated_size: None, turned: false }));
+                return Ok(Some(Opened { decoded: animated(out), note: Some(format!("Only the first frames could be read: {e}")), stated_size: None, turned: false, profile: None }));
             }
             Err(e) => return Err(readable(e)),
         };
@@ -185,14 +240,15 @@ fn animation(path: &Path, format: Format) -> Result<Option<Opened>, String> {
     }
     match out.len() {
         0 => Err("This picture has no frames to show.".into()),
-        1 => Ok(Some(Opened { decoded: Decoded::Still(out.remove(0).picture), note: None, stated_size: None, turned: false })),
+        1 => Ok(Some(Opened { decoded: Decoded::Still(out.remove(0).picture), note: None, stated_size: None, turned: false, profile: None })),
         _ if over_budget => Ok(Some(Opened {
             decoded: Decoded::Still(out.remove(0).picture),
             note: Some("This animation is too large to play; its first frame is shown.".into()),
             stated_size: None,
             turned: false,
+            profile: None,
         })),
-        _ => Ok(Some(Opened { decoded: animated(out), note: None, stated_size: None, turned: false })),
+        _ => Ok(Some(Opened { decoded: animated(out), note: None, stated_size: None, turned: false, profile: None })),
     }
 }
 
@@ -221,7 +277,7 @@ fn svg(path: &Path) -> Result<Opened, String> {
         rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
     let stated = (size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32);
-    Ok(Opened { decoded: Decoded::Still(Picture { width, height, rgba }), note: None, stated_size: Some(stated), turned: false })
+    Ok(Opened { decoded: Decoded::Still(Picture { width, height, rgba }), note: None, stated_size: Some(stated), turned: false, profile: None })
 }
 
 #[cfg(test)]
@@ -308,6 +364,25 @@ mod tests {
         let Decoded::Still(p) = opened.decoded else { panic!("still") };
         assert_eq!(p.width, 2 * p.height);
         assert_eq!(&p.rgba[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn colours_in_another_profile_are_converted_for_the_screen() {
+        // An orange in Display P3, which is a more saturated orange in sRGB.
+        let mut p3 = moxcms::ColorProfile::new_display_p3();
+        p3.description = Some(moxcms::ProfileText::PlainString("Display P3".into()));
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder.set_icc_profile(p3.encode().unwrap()).unwrap();
+        encoder.write_image(&[220, 120, 40, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+        let path = temp("p3.png");
+        std::fs::write(&path, png).unwrap();
+        let opened = decode(&path).unwrap();
+        assert_eq!(opened.profile.as_deref(), Some("Display P3"));
+        assert!(opened.note.is_none(), "{:?}", opened.note);
+        let Decoded::Still(p) = opened.decoded else { panic!("still") };
+        assert!(p.rgba[0] > 220 && p.rgba[2] < 40, "P3 orange should be more saturated in sRGB: {:?}", &p.rgba[..4]);
+        assert_eq!(p.rgba[3], 255);
     }
 
     #[test]
