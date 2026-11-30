@@ -54,10 +54,10 @@ the mockup rather than this spec (Light and color, Straighten, Annotate, Ask
 AI); Chris added them to the plan the same day, and they are specified
 below.
 
-Left of Phase 1, all needing the VM or the Dell rather than code:
+Phase 0's coverage check against Ristretto was done in the VM on
+2026-11-30 (see "Coverage check"), and the viewer rows shown in Westlight
+there. Left of Phase 1:
 
-- Phase 0's coverage check against Ristretto in the VM, and the viewer half
-  of the coverage table demonstrated there.
 - Timing on the Dell (a 12 megapixel photo in under a second, a folder of
   10,000) and memory with a 48 megapixel photo.
 
@@ -462,33 +462,54 @@ Record the Dell's exact model, CPU, memory, and storage, cold and warm condition
 
 ## The current viewer
 
-FellowshipOS Desktop currently ships **Ristretto** (Xfce, GTK 3; Debian 0.13.4) as the image viewer, with `tumbler` for its thumbnails. `image/desktop/fellowship-mimeapps.list` opens PNG, JPEG, GIF, WebP, BMP, TIFF, and SVG in Ristretto.
+FellowshipOS Desktop currently ships **Ristretto** (Xfce, GTK 3) as the image viewer. The checked image, FellowshipOS Desktop 0.4.3, has Ristretto 0.13.3 (Debian trixie); `image/desktop/fellowship-mimeapps.list` opens PNG, JPEG, GIF, WebP, BMP, TIFF, and SVG in it.
 
-## Coverage check
+## Coverage check (done 2026-11-30)
 
-Westlight becomes the default only after this table is completed by testing Ristretto in the FellowshipOS VM (not from memory), then demonstrating each row in Westlight in the same VM. Rows marked "to verify" are Ristretto features expected from its documentation and menus but not yet confirmed in our session.
+Checked in a VM booted from `fellowshipos-desktop-amd64-0.4.3.hybrid.iso` (the newest Desktop ISO built; live session, virtio GPU), with nine test pictures: JPEG (with camera, exposure and GPS EXIF), PNG, WebP, BMP, TIFF, an animated GIF, SVG, a JPEG stored sideways with an orientation tag, and a plain JPEG. Ristretto was driven by keyboard and screenshots, its menus and Preferences photographed, and files checked from a shell; then Westlight (built for trixie, same session) was put through the same rows. The 0.4.3 image is older than current desktop work, which matters for two rows (marked).
 
-| Feature | Ristretto (to verify in VM) | Westlight plan |
+| Feature | Ristretto 0.13.3 (seen in the VM) | Westlight (seen in the VM) |
 | --- | --- | --- |
-| Open PNG, JPEG, GIF, WebP, BMP | Yes | Release one |
-| Open TIFF | Yes | Required before replacement (view; edit deferred) |
-| Open SVG | Yes | Required before replacement (view; edit deferred) |
-| Animated GIF playback | To verify | Play, no editing |
-| Previous and next in folder | Yes | Release one, Strider order |
-| Sort by name, type, date | Yes (its own setting) | Follows Strider instead |
-| Thumbnail bar | Yes | Filmstrip |
-| Zoom fit, 100%, in, out | Yes | Release one |
-| Fullscreen | Yes | Release one |
-| Slideshow with interval | Yes | Release one |
-| Rotate and flip | To verify whether saved or view only | Saved, lossless where possible |
-| Save copy | Yes | Release one |
-| Delete or move to trash | Yes | Trash only |
-| Open with | Yes | Release one |
-| Set as wallpaper | Yes, but to verify it reaches the Fellowship desktop's wallpaper (likely not, since it targets other desktops) | Release one, through the Fellowship wallpaper setting |
-| Copy to clipboard | To verify | Release one |
-| Image properties | Yes | Release one |
-| Print | To verify | Not planned for release one; if Ristretto has it, decide before replacement |
-| Crop, resize, convert, erase | No | Westlight additions |
+| JPEG, PNG, BMP, TIFF | Open | Open |
+| **WebP** | **Not opened**: left out of the folder (counted 8 of 9 files), though the default-apps list sends WebP to it | Opens |
+| SVG | Opens | Opens, reporting the drawing's own size |
+| Animated GIF | Plays | Plays |
+| Orientation tag | Shown upright (status bar gives the stored size) | Shown upright, upright size |
+| Previous and next | Name order; **wraps** from last to first (a preference, on) | Strider's order (or Strider's list); stops at the ends |
+| Sort by | File name, type, date (its own setting) | Follows Strider |
+| Thumbnail bar | Yes (no thumbnails in 0.4.3: no thumbnailer in that image) | Filmstrip (T) with thumbnails |
+| Zoom fit, 100%, in, out | Toolbar | Toolbar and keys |
+| Fullscreen | F11 | F11, F, double-click |
+| Slideshow | F5, **in the window**; time set in Preferences (5 s) | F5, fullscreen; time changed with + and − while playing |
+| Rotate and flip | **View only**: the file is unchanged and nothing offers to save; remembered while open | Not yet (Phase 2: saved, lossless where possible) |
+| Save copy | Yes | Not yet (Phase 2) |
+| Delete | Asks, then the freedesktop Trash | The same Trash, no question, with Undo |
+| Open with | Yes ("Open With Other Application…" only in this image) | The apps for the type, default marked |
+| Set as wallpaper | Asks None, Xfce or GNOME, then Xfce's dialog; **the Fellowship desktop doesn't change** and no Fellowship setting is written | Saves the desktop's wallpaper choice (seen on current code in the nested test; the 0.4.3 desktop predates that setting) |
+| Copy to clipboard | Menu entry; contents not checked (no clipboard tool in the image) | Works on current code (nested test: PNG on the clipboard); on 0.4.3 the desktop is too old and Westlight says to log out and back in |
+| Properties | Hands over to the file manager's Properties (Nemo in 0.4.3): name with **rename**, type, size, dates, **permissions**, Open With | Its own card: file, size, colour profile, and EXIF (taken, camera, exposure, location) |
+| **Print** | **Yes** (GTK print dialog) | No |
+| Recently used, Clear private data | Yes | No |
+| Preferences | Background colour, smoothing, quality limit; fullscreen clock; **pointer hidden after 1 s in fullscreen**; slideshow time; invert wheel zoom; open maximized; wrap around; wallpaper method | None |
+| Escape | **Closes the app** when not fullscreen | Closes menus, cards and fullscreen; never the app (Ctrl+W, Ctrl+Q) |
+| Keyboard for every action | Menu bar with F10 | F10 opens the ⋮ menu, arrows and Enter (added during this check) |
+
+### Found and fixed during the check
+
+- **Trash on a live system:** the shared Trash code (Strider's, now also Westlight's) compared a file's device with the home Trash's. On an overlay filesystem a file can report its layer's device while folders report the overlay's, so items were trashed into a `.Trash-1000` folder beside them instead of the home Trash. It now asks the folder holding the item; checked in the VM. Strider had the same fault.
+- **Keyboard access:** Westlight's ⋮ menu had no keyboard route, so Set as Wallpaper and Open With needed a mouse. F10 (or the Menu key) now opens it.
+
+### Gaps for Chris to decide before replacement
+
+- **Print**: Ristretto has it; Westlight doesn't (the open decision below).
+- **Wrap around** at the ends, Ristretto's default.
+- **Hiding the pointer in fullscreen** after a moment, which Westlight should simply do.
+- **Rename and permissions**, which Ristretto gets from the file manager's Properties.
+- **Recently used** pictures.
+- **Escape closing the window**: Ristretto users may expect it; Westlight uses Escape to back out of things, as the spec says.
+- The rest of Ristretto's preferences (background colour, fullscreen clock, wheel direction).
+
+Neither viewer was timed on the Dell; that is still owed. Westlight needs a desktop at least as new as the wallpaper setting and the compositor's copy request, which a package dependency should state when Westlight is packaged.
 
 Replacement also requires: no regression in startup time against Ristretto on the Dell; the Fellowship app look; keyboard access parity. When all rows are covered, the replacement is a separate change in fellowship-desktop (package list, mimeapps list, app ID matching) brought to Chris for approval.
 
@@ -555,7 +576,8 @@ Dependencies outside Westlight:
 Chris should settle these before the relevant phase:
 
 - Default for "Keep location" on Save copy (Phase 2).
-- Whether Ristretto's print feature, if confirmed, must be matched before replacement (Phase 0).
+- Whether Print must be matched before replacement: Ristretto has it (confirmed in the VM).
+- Which of the other gaps in the coverage check to close before replacement: wrap around, rename and permissions, recently used, Escape closing the window, Ristretto's other preferences.
 - Standalone recovery store retention and size budget (Phase 2).
 - Local model choice and whether to pursue a local generative backend (end of Phase 4).
 - Initial cloud provider and acceptable per-edit cost; whether cloud waits for the system AI service (Phase 6).
