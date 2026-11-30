@@ -31,13 +31,18 @@ before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
 | Strider's natural name order moved into a shared crate, so the two can't drift | `crates/natural-order` |
 | Strider's remembered sort for a folder read from its settings (rule 1), behind the `fellowship` feature; standalone builds use the default order | `crates/westlight/src/strider.rs` |
 | The window: open a picture, a folder, or several pictures; previous, next, first, last; fit, 100%, zoom steps, Ctrl+wheel zoom, drag to pan; fullscreen; animation playback; status bar; damaged and unknown files give a message and navigation carries on; decoding off the window's thread with the neighbours decoded ahead | `crates/westlight` |
+| Move to Trash (Delete), into the shared freedesktop Trash with Undo (Ctrl+Z); the Trash code moved out of Strider into a shared crate | `crates/freedesktop-trash` |
+| Copy (Ctrl+C): the frame shown, as a PNG, through the compositor as Screenshot does | `crates/westlight/src/actions.rs` |
+| Set as Wallpaper with Fill, Fit or Centre (arrows and Enter work): a copy kept with the person's own wallpapers, the desktop's choice saved, the desktop told to reload. A photo with an orientation tag, or a type the desktop can't draw, goes in as an upright PNG | `crates/westlight/src/actions.rs` |
 | Desktop file (not installed in the image) | `crates/westlight/data` |
 | Unit tests (core, ordering, zoom, arguments, keys) and a nested-session test with screenshots | `tests/westlight.sh` |
 
 Still to do in Phase 1: the Strider handoff (Strider passing its list and
-selection), new and removed files while open, trash, copy, open with, set as
-wallpaper, slideshow, filmstrip, properties, an Open dialog, the app icon,
-colour profiles, and timing on the Dell. Phase 0's coverage check against
+selection), new and removed files while open, open with, slideshow,
+filmstrip, properties, an Open dialog, the app icon,
+colour profiles, and timing on the Dell. Built standalone (without the
+`fellowship` feature), Copy and Set as Wallpaper are greyed out; copying
+there needs its own clipboard route. Phase 0's coverage check against
 Ristretto is still owed. Westlight is not in the image, and Ristretto stays
 the default.
 
