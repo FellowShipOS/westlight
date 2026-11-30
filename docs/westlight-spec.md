@@ -1,0 +1,433 @@
+# Westlight: image viewer and editor specification
+
+**Draft specification, revision 2 · November 30, 2026**
+
+Westlight is a lightweight desktop image viewer with the everyday editing tools needed to crop, mirror, resize, and convert photos, plus optional smart erase. All viewing and editing, including smart erase with the local backend, must work offline without an account. Cloud AI is an explicit opt-in.
+
+This revision records Chris's decisions of November 30, 2026. Those decisions **authorize planning, not implementation**. No code, packages, or image changes are authorized until Chris approves the Phase 0 outcome.
+
+## Decisions recorded in this revision
+
+| Topic | Decision |
+| --- | --- |
+| Home | Planned in the fellowship-desktop repository, built so it can later move into its own repository and keep its own version |
+| AI | Both local and cloud backends; local is the default. Local inpainting makes smart erase work offline. Choose a model only after evaluating quality, licence, packaging, and performance on target hardware |
+| Lossless edits | Lossless JPEG rotate and flip where possible. Any edit that needs recompression or trimming says so before saving |
+| Saving | Save copy is the default; Replace original is included. A recoverable original is kept before every replacement, working with the planned Rewind service and also when Westlight runs standalone |
+| Viewer actions | Move to trash, copy to clipboard, open with, set as wallpaper, and slideshow are in scope |
+| Order | Match Strider's order. Use Strider's ordered list and selected image when launched from Strider; a defined fallback otherwise |
+| AI output size | Every adapter's contract declares its sizing. Westlight defines crop, scaling, alignment, and compositing, and flags results that lost source detail |
+| Metadata | Explicit per save path. EXIF and GPS are handled separately from orientation and colour profiles. Removing everything to simplify release one is not acceptable |
+| Default viewer | Westlight replaces Ristretto only after a demonstrated feature coverage check (see "Replacing the current viewer") |
+
+# Product goals
+
+A user should be able to open a photo, make a small edit, and save it (as a copy or over the original, with a way back) without learning a painting application or importing a photo library.
+
+Westlight should:
+
+- Open files and browse neighbouring images in the same order Strider shows them.
+- Make crop, rotate, mirror, resize, and format conversion easy to find.
+- Never lose an original: copies by default; replacement keeps a recoverable original.
+- Offer smart erase in the same editing workflow, working offline by default.
+- Keep cloud AI configuration out of ordinary viewing and editing.
+
+Success means common edits take only a few clear actions and the app stays fully useful with networking disabled.
+
+# Scope and release boundaries
+
+| Release | Included |
+| --- | --- |
+| First usable release (viewer + local editor) | Folder browsing in Strider order, viewing, zoom, fullscreen, slideshow, filmstrip; trash, copy, open with, wallpaper; crop, rotate, flip, resize; lossless JPEG rotate and flip; export; Save copy and Replace original with recovery; undo and redo; defined metadata handling |
+| Smart erase release | Brush selection, local inpainting backend (default), optional cloud backend, progress and cancellation, before and after comparison, accept or discard |
+| Later candidates | Batch conversion, more input and output formats, basic exposure and colour controls, background removal, AI describe and question features through the system AI service |
+
+The first release does not include a photo catalogue, facial recognition, cloud synchronization, RAW development, painting tools, layers, video editing, or unrestricted AI image generation.
+
+# Primary workflows
+
+## View and browse
+
+Open an image from Strider, an Open dialog, another app, or drag and drop. Fit the photo to the window. Previous and next follow the order defined in "Navigation order". Provide zoom, pan, actual size, fullscreen, slideshow, and an optional filmstrip.
+
+## Everyday viewer actions
+
+| Action | Behaviour |
+| --- | --- |
+| Move to trash | Uses the freedesktop Trash, the same one Strider uses, so Strider's Trash can restore it. Moves to the next image. Never deletes permanently from Westlight. With unsaved edits, ask first |
+| Copy to clipboard | Copies the current image as displayed after applied edits (PNG data) and also offers the file. Wayland clipboard through the Fellowship session |
+| Open with | Lists installed apps that accept the image type, as Strider's Open With does. Unsaved edits prompt first, since the other app sees only the file on disk |
+| Set as wallpaper | Writes through the desktop's wallpaper setting (`fellowship-theme` wallpaper choice), which copies the picture into the person's wallpaper folder, with Fill, Fit, and Centre. Standalone on another desktop: hide the action, or use a documented desktop-specific method |
+| Slideshow | Fullscreen, adjustable interval, pause, previous and next; follows the same order; skips files that cannot be opened and says so |
+
+## Make a basic edit
+
+Choose a tool, adjust its controls on the photo, and apply or cancel. Applying adds one undo step. Leaving an image with unsaved changes offers Save copy, Replace original, Discard, or Cancel.
+
+## Save
+
+- **Save copy** (default): choose destination, format, and options; show final dimensions and what metadata the copy will keep. Never changes the source.
+- **Replace original**: shows what will happen to the file (lossless or recompressed, metadata kept or changed), stores a recoverable original first, then replaces. Offered only when the source is writable and still matches what was opened.
+
+## Remove an object
+
+Brush over an unwanted object, choose Erase, and review the candidate. Accept adds the edit to history; Discard leaves the working image unchanged. AI failure never interrupts local editing.
+
+# Interface
+
+A single main window with a central canvas, a compact toolbar, and controls shown only for the active tool.
+
+| Area | Contents |
+| --- | --- |
+| Toolbar | Open, previous and next, zoom, crop, rotate, flip, resize, smart erase, undo and redo, Save copy; a menu with Replace original, Move to trash, Copy, Open with, Set as wallpaper, Slideshow, Properties |
+| Image canvas | Photo, crop handles, or erase selection overlay |
+| Tool panel | Active tool settings with Apply and Cancel |
+| Status area | Filename, position in list (for example 12 of 340), pixel dimensions, zoom, unsaved indicator, and a lossless indicator when only lossless edits are pending |
+| Optional filmstrip | Neighbouring images, loaded incrementally |
+
+Smart erase is always visible. With no backend usable, it says why (for example, the local model is not installed) and how to fix it, following the desktop's "show everything, hide nothing" rule. No setup is required on first launch.
+
+Keyboard access, visible focus, labelled controls, adjustable brush size, and readable high contrast overlays are required. Arrow keys navigate when the canvas has focus and no active tool uses them. Escape cancels the active tool, then leaves slideshow or fullscreen. Familiar shortcuts for Open, Undo, Redo, Save copy, Copy, and Delete (to trash).
+
+Westlight follows the Fellowship app look (theme colours, fonts, title bar conventions) when running in FellowshipOS, and falls back to a neutral built-in theme standalone.
+
+# Navigation order
+
+## Launched from Strider
+
+Strider passes the ordered list of images it is showing and the selected image, through a small versioned handoff (for example, a list file in the runtime directory referenced on the command line, or a D-Bus call; Phase 0 chooses). The list reflects Strider's view at launch: its sort key, direction, hidden-file setting, and any search filter. Westlight keeps that order for the session. Files added to the folder later are appended at the position the same sort rules would give them; removed files are dropped from the list.
+
+## Opened independently
+
+When opened from another app, the command line, or a dialog:
+
+1. If Strider has a remembered sort for that folder, use it (sort key and direction from Strider's saved folder preferences, read through a shared, versioned reader).
+2. Otherwise use Strider's default: name order, natural number order ("file2" before "file10"), case ignored, a leading dot ignored, ascending.
+3. Hidden files are excluded unless the opened file is itself hidden.
+4. Only supported image types are in the list; unsupported files are skipped silently in navigation.
+5. When several files are passed on the command line, only those files are listed, in the order given.
+
+The natural-order comparison is shared code, not a copy, so the two apps cannot drift. Standalone, Westlight carries the same algorithm and uses rule 2.
+
+# Local editing requirements
+
+| Tool | Required behaviour |
+| --- | --- |
+| Crop | Draggable corners and edges; freeform, original ratio, square, 4:3, 3:2, and 16:9 presets; pixel dimension feedback |
+| Rotate | Left or right in 90 degree steps |
+| Flip | Horizontal mirror and vertical flip |
+| Resize | Width and height in pixels, linked aspect ratio by default, percentage scaling, a clear sign when enlarging |
+| Export | Format, destination, and JPEG or WebP quality where applicable |
+| Undo and redo | Reverse applied edits, including accepted erase edits, without reloading the source |
+
+Orientation metadata is applied before display or crop coordinates are calculated. Edits use full resolution data or a reproducible operation sequence. Image transforms are separate from display zoom and pan. Export encodes once from the working representation.
+
+If the output format cannot store transparency, offer a background colour before export. Never silently flatten transparency or stretch an image while aspect ratio is locked.
+
+## Lossless JPEG rotate and flip
+
+When the only pending edits on a JPEG are 90 degree rotations and flips, saving uses a lossless DCT-domain transform (the libjpeg-turbo transform approach) instead of decoding and re-encoding. This applies to both Save copy (same format) and Replace original.
+
+- **Perfect:** dimensions are multiples of the JPEG block size (8 or 16 pixels, depending on chroma subsampling), so the transform is exact.
+- **Needs trimming:** otherwise, a lossless transform must drop the partial edge blocks, losing up to 15 pixels on one or two edges. Before saving, Westlight says exactly how many pixels will be trimmed from which edges and offers: Trim (lossless), Recompress (keeps every pixel, slight quality loss), or Cancel.
+- **Needs recompression:** any other edit (crop to an arbitrary rectangle, resize, erase), format conversion, or a progressive or unusual JPEG the transform cannot handle. The save dialog states "This will re-encode the image" and shows the quality setting.
+- Lossless crop to block boundaries is a later candidate, not release one.
+
+The status area shows a lossless indicator while only lossless edits are pending, so the user knows before opening the save dialog. Orientation after a lossless transform is normalized (tag set to 1) and the embedded thumbnail regenerated or removed.
+
+# Formats
+
+Required input: JPEG, PNG, WebP, BMP, and GIF (static; animated GIF and WebP play in the viewer but cannot be edited in release one, and Westlight never silently exports one frame). Required output: JPEG, PNG, WebP (lossy and lossless).
+
+Viewing TIFF and SVG is required before Westlight can replace Ristretto, because the desktop currently opens both in Ristretto. Editing them may stay deferred: Westlight shows them, offers Save copy to a supported format, and explains that editing in the original format is not available.
+
+HEIC, AVIF, and camera RAW stay deferred pending codec, licence, and behaviour review. Unsupported files show a useful message and navigation continues.
+
+# Metadata
+
+Metadata falls into four separately handled categories:
+
+| Category | Contents | Rule |
+| --- | --- | --- |
+| Orientation | EXIF orientation tag | Always applied on open. Every save writes upright pixels with orientation 1, so no viewer rotates it twice |
+| Colour profile | Embedded ICC profile | Interpreted on open. Kept on every save to a format that can hold it (JPEG, PNG, WebP). Never removed by privacy options, so removing location never changes appearance |
+| Descriptive EXIF/XMP/IPTC | Camera, lens, exposure, date taken, author, copyright, description, keywords | Kept or removed as one choice ("Keep photo details") |
+| Location | GPS fields in EXIF, location fields in XMP | Its own choice ("Keep location"), independent of photo details |
+| Derived data | Embedded thumbnail, stale dimensions | Always regenerated or removed so they match the saved image |
+
+Maker notes and unrecognized fields are kept only on lossless transforms, where the original bytes are carried; on re-encode they are dropped and the save dialog says "some camera-specific fields will not be kept".
+
+## What each save path does
+
+| Save path | Pixels | Photo details | Location | Colour profile |
+| --- | --- | --- | --- | --- |
+| Save copy, same format | Lossless if eligible, else re-encoded | Kept by default; toggle | Kept by default; toggle | Kept |
+| Save copy, converting format | Re-encoded | Kept where the format supports the fields; toggle | Kept by default; toggle | Kept |
+| Replace original, lossless | Lossless transform | Kept | Kept | Kept |
+| Replace original, re-encoded | Re-encoded | Kept | Kept | Kept |
+| Remove metadata (explicit action) | As above | Removed | Removed | Kept |
+| Cloud AI request copy | Region only (see AI contract) | Removed | Removed | Converted to sRGB, profile not sent |
+| Local AI request | Region only, in memory | Not used | Not used | Converted to the model's working space |
+| Copy to clipboard | Pixels only | Not included | Not included | Converted to sRGB |
+
+Replace original never removes metadata implicitly; removing details from the original is a separate, explicit Remove metadata action with its own confirmation.
+
+The toggles in the save dialog show the default state, and the dialog lists the fields found (for example "Location: 51.75, −1.26"). Whether location should default to off for Save copy is an open decision for Chris.
+
+The set of supported fields is defined and tested before release. Westlight does not promise byte-for-byte metadata preservation except on lossless transforms.
+
+# Smart erase
+
+## Behaviour
+
+The user paints a selection with add and subtract brushes, revises or clears it, then explicitly submits. No photo is processed or sent merely because it was opened.
+
+The request uses the current edited image, its mask, and the image revision. If the user keeps editing or changes images while it runs, the result stays tied to its revision and never overwrites newer work.
+
+States: Ready, Preparing, Uploading (cloud only), Processing, Candidate ready, Failed, Cancelled. Cancel stops local work and discards late results; remote cancellation and charges depend on the provider.
+
+Before acceptance: before and after at the same zoom and position; Accept, Discard, and explicit Try again; source untouched; returned image validated; a detail-loss notice where applicable (see below).
+
+## Backends
+
+| Backend | Role | Requirements |
+| --- | --- | --- |
+| Local inpainting | Default; works offline | Installed as a separate optional package so the base viewer stays small; runs on CPU, uses GPU when available |
+| Local generative (optional) | Higher quality for hard scenes, if hardware allows | Only offered when the machine meets its documented requirements |
+| Cloud | Opt-in | Explicit disclosure before upload; credentials in the OS credential store or the system AI service |
+
+No automatic fallback from local to cloud, ever. If the local backend fails, Westlight says so and offers Try again; switching to cloud is a separate deliberate choice.
+
+## Local model evaluation (before choosing)
+
+Candidates to evaluate, with nothing chosen yet:
+
+- LaMa family (Fourier convolution inpainting; Big-LaMa weights)
+- MI-GAN (small, built for mobile-class hardware)
+- Other inpainting models found during evaluation; any with non-commercial licences are recorded and excluded
+- Qwen-Image-Edit or similar as the optional local generative backend
+
+Each candidate is scored on:
+
+| Criterion | Measured as |
+| --- | --- |
+| Quality | Human review on a fixed photo set: textured backgrounds, faces near the selection, shadows, thin objects, text, large photos; plus unintended change outside the mask |
+| Licence | Code licence and weights licence, separately; redistribution allowed in a Debian package; attribution needs |
+| Packaging | Runtime (ONNX Runtime or similar from Rust), weights size, whether it fits the apt feed, Debian availability of the runtime |
+| Performance | Time and peak memory for 1, 12, and 48 megapixel photos with small and large masks, on the reference Dell (CPU only) and one machine with a GPU |
+
+The evaluation report is a Phase 3 deliverable and Chris chooses from it.
+
+## Relationship to the system AI service
+
+The FellowshipOS system AI plan says AI configuration and credentials are not duplicated across apps. So:
+
+- In FellowshipOS with the system AI service installed, Westlight's cloud backend uses the service's connection, provider choice, disclosure settings, and Component switch. Westlight does not store its own cloud key.
+- Standalone, Westlight has its own minimal cloud settings, with the key in the OS credential store.
+- The local inpainting backend runs in-process or in a Westlight worker in both cases; it needs no service and no permission grants because it touches only in-memory pixels Westlight already has.
+- Describe-image and question features are later candidates that go through the system AI service only.
+
+# AI backend contract
+
+One adapter interface; the editor does not depend on any one provider.
+
+## What every adapter declares
+
+- Supported operations (erase now; others later)
+- Accepted input formats and maximum input dimensions and bytes
+- Mask convention (which value means "replace", soft or binary, same size as image or not)
+- **Output sizing:** whether output matches input size exactly, or is one of a fixed set of sizes, or follows another rule; maximum output dimensions
+- Whether it may alter pixels outside the mask
+- Remote cancellation support, usage or cost reporting, and whether requests are billable
+- Local or remote, and the destination host for remote adapters
+
+## How Westlight builds a request
+
+1. **Region:** take the mask's bounding box, expand it by a context margin (starting proposal: 50% of the box size, at least 64 pixels each side; tuned in evaluation), and clamp it to the image.
+2. **Shape:** if the adapter only accepts certain aspect ratios or sizes, grow the region (never shrink it) to the nearest accepted aspect ratio, still within the image. If the image is smaller than the shape needed, pad with edge pixels and record the padding.
+3. **Scale:** if the region is larger than the adapter's maximum, scale it down to fit, preserving aspect ratio. Record the scale factor. Scale the mask with it, using nearest-neighbour for binary masks.
+4. **Send:** region pixels (sRGB, metadata removed for cloud), the mask, the instruction, a request ID, and the source revision.
+
+## How Westlight handles the result
+
+1. **Validate:** decodes, expected dimensions per the adapter's declared sizing, no unexpected rotation. Otherwise reject with an actionable message.
+2. **Scale back:** resize the result to the region's original size with a high-quality filter; remove padding.
+3. **Align:** compare result and original pixels outside the mask. If they differ beyond a tolerance, estimate a small shift; if a shift cannot be found within a few pixels, reject the result as misaligned rather than composite it.
+4. **Composite:** blend the result into the working image using the mask, feathered by a few pixels inside the mask edge. Pixels outside the feathered mask are the original working pixels exactly, whatever the provider did to them.
+5. **Colour match:** if the result's tone is shifted relative to the surroundings, apply a correction derived from the unmasked context ring, limited to the masked area. Whether this is needed is decided in evaluation.
+
+## Detail loss
+
+A result **cannot retain source detail** when the region was scaled down in step 3. In that case the candidate review shows a notice such as "The replaced area is at 40% of the photo's resolution and may look softer", with the scale factor. The same notice appears when an adapter's declared output is smaller than its input. Westlight never presents a downscaled result as full detail.
+
+Local inpainting adapters should run at full region resolution where memory allows, so the notice is mainly a cloud concern; the evaluation records each local model's practical resolution limit.
+
+## Errors and retries
+
+Authentication, rate limit, network, validation, and provider failures become actionable messages. A potentially billable request is never retried automatically after an ambiguous timeout; Westlight offers a deliberate retry and says the earlier one may still have completed.
+
+# Saving and recovery
+
+## General rules
+
+Writes go to a temporary file in the destination folder, are finished and synced, then atomically renamed over the destination where the filesystem supports it. Permission errors, a full disk, interrupted writes, and encoder failures leave the source and any existing destination intact. A cancelled save does not mark the document saved. If the source changes or disappears while open, Westlight says so before any action that could replace it.
+
+## Replace original
+
+1. Check the source is unchanged since it was opened (size, modification time, and a content hash for files under a size limit; for larger files, size and time plus a partial hash).
+2. **Preserve a recoverable original first**, using the recovery provider below. If that fails, nothing is written.
+3. Write the replacement as above, keeping the original's permissions and, where possible, ownership and timestamps policy (modification time becomes now).
+4. Verify the new file decodes, then record the outcome.
+5. Westlight shows "Original kept — Restore" for this file, and Properties lists available originals.
+
+## Recovery providers
+
+Westlight talks to recovery through one internal interface with two implementations:
+
+- **Rewind (FellowshipOS, when the service exists):** Westlight asks the Rewind service to capture the file before writing, following its write protocol (capture, durable journal, then mutate). The replacement appears in System Manager's Activity and Rewind as a Westlight task. Rewind's conflict rules apply on restore.
+- **Westlight's own store (standalone, or Rewind absent):** the original file is copied, not moved, into `$XDG_DATA_HOME/westlight/originals/`, with a small record (original path, time, hashes of before and after, file permissions). Restore puts it back, checking first that the current file is still the one Westlight wrote; if not, it restores beside it instead of overwriting.
+
+The standalone record format is documented and versioned so Rewind can import it later, and the two never both capture the same replacement. Retention for the standalone store: keep originals for a set period (proposal: 30 days) and within a size budget (proposal: 2 GB), never deleting the most recent original of a file without warning; both are settings. If the store is full or the disk lacks space for the copy, Replace original is unavailable and says why.
+
+Recovery copies are private (mode 0600, directory 0700). They are not backups: losing the disk loses them, and the dialog does not claim otherwise.
+
+## Crash recovery
+
+Recovering unsaved working edits after a crash is a later candidate. Release one must say that unsaved edits may not survive a crash. Replacements in progress at a crash are reconciled on next start: either the original is intact, or the replacement completed and the recovery copy exists.
+
+# Architecture
+
+## In fellowship-desktop now, standalone later
+
+Westlight is planned as crates in the fellowship-desktop workspace, structured so it can move to its own repository without rewriting:
+
+| Crate | Contents | May depend on |
+| --- | --- | --- |
+| `westlight-core` | Document and history model, operations, decode and encode, lossless JPEG, metadata, navigation ordering, recovery interface and standalone store, AI adapter interface and request/composite logic | No UI toolkit, no Fellowship crates |
+| `westlight-ai-*` | One crate per backend (local inpainting, cloud providers); each optional | `westlight-core` |
+| `westlight` | The iced application | `westlight-core`; Fellowship integration behind a `fellowship` feature |
+
+Fellowship integration points behind the feature flag: theme and app look (`fellowship-theme`), wallpaper choice (`fellowship-theme::wallpaper`), Strider handoff and folder sort preferences, the shared freedesktop Trash code, the Rewind client, and the system AI client. Built without the feature, Westlight uses a neutral theme, the standalone recovery store, its own Trash implementation of the same spec, and its own AI settings.
+
+Code Strider and Westlight must share (Trash, natural order, the folder sort preference reader, the Open With app list) moves from `fellowship-files` into a small shared crate, rather than being copied. That move is part of Phase 1.
+
+Westlight has its own version number from the start (independent of the desktop's `VERSION`), its own changelog section, and its own Debian package, so a later repository split changes where it is built, not how it is released.
+
+## Runtime structure
+
+The document model owns the source reference, normalized dimensions and colour information, edit history, current revision, unsaved state, recovery state, and AI candidates. Rendering uses a reduced preview where needed; export uses full resolution.
+
+Decoding, thumbnails, export, lossless transforms, and AI work run off the UI thread and are tagged with image and revision so stale jobs cannot replace the current view. Thumbnail cache and undo memory are bounded, using operation history or temporary backing files rather than unlimited full-resolution buffers.
+
+API keys are never in source, logs, exported metadata, or plain config. Cloud requests disclose the upload first, strip metadata, and keep only temporary data, removed after completion or failure.
+
+# Performance and reliability targets
+
+Proposed targets, measured on the reference machine (the small Dell, CPU only) and a fixed fixture set:
+
+- A typical 12 megapixel JPEG reaches an interactive fitted view within one second of opening, app already running.
+- Zoom, pan, and selection stay responsive during decoding, saving, and AI work.
+- A folder of 10,000 entries does not decode every photo before the first one opens.
+- A 48 megapixel photo can be cropped, resized, and exported without exhausting memory.
+- Lossless rotate of a 12 megapixel JPEG completes within one second.
+- Local smart erase on a 12 megapixel photo with a typical selection: target set after model evaluation.
+- Oversized or damaged images fail gracefully, with pixel and allocation limits checked before large allocations.
+
+Record the Dell's exact model, CPU, memory, and storage, cold and warm conditions, and measured results before accepting these.
+
+# Replacing the current viewer
+
+## The current viewer
+
+FellowshipOS Desktop currently ships **Ristretto** (Xfce, GTK 3; Debian 0.13.4) as the image viewer, with `tumbler` for its thumbnails. `image/desktop/fellowship-mimeapps.list` opens PNG, JPEG, GIF, WebP, BMP, TIFF, and SVG in Ristretto.
+
+## Coverage check
+
+Westlight becomes the default only after this table is completed by testing Ristretto in the FellowshipOS VM (not from memory), then demonstrating each row in Westlight in the same VM. Rows marked "to verify" are Ristretto features expected from its documentation and menus but not yet confirmed in our session.
+
+| Feature | Ristretto (to verify in VM) | Westlight plan |
+| --- | --- | --- |
+| Open PNG, JPEG, GIF, WebP, BMP | Yes | Release one |
+| Open TIFF | Yes | Required before replacement (view; edit deferred) |
+| Open SVG | Yes | Required before replacement (view; edit deferred) |
+| Animated GIF playback | To verify | Play, no editing |
+| Previous and next in folder | Yes | Release one, Strider order |
+| Sort by name, type, date | Yes (its own setting) | Follows Strider instead |
+| Thumbnail bar | Yes | Filmstrip |
+| Zoom fit, 100%, in, out | Yes | Release one |
+| Fullscreen | Yes | Release one |
+| Slideshow with interval | Yes | Release one |
+| Rotate and flip | To verify whether saved or view only | Saved, lossless where possible |
+| Save copy | Yes | Release one |
+| Delete or move to trash | Yes | Trash only |
+| Open with | Yes | Release one |
+| Set as wallpaper | Yes, but to verify it reaches the Fellowship desktop's wallpaper (likely not, since it targets other desktops) | Release one, through the Fellowship wallpaper setting |
+| Copy to clipboard | To verify | Release one |
+| Image properties | Yes | Release one |
+| Print | To verify | Not planned for release one; if Ristretto has it, decide before replacement |
+| Crop, resize, convert, erase | No | Westlight additions |
+
+Replacement also requires: no regression in startup time against Ristretto on the Dell; the Fellowship app look; keyboard access parity. When all rows are covered, the replacement is a separate change in fellowship-desktop (package list, mimeapps list, app ID matching) brought to Chris for approval.
+
+# Acceptance criteria
+
+| Scenario | Required result |
+| --- | --- |
+| Offline first launch | Open, browse, crop, flip, resize, export, and local smart erase (with the local package installed) work without login or networking |
+| Strider order | Launched from Strider in each sort mode and direction, next and previous match Strider's view exactly; with a search filter, only the filtered images |
+| Independent order | Opened from the command line, order matches Strider's remembered sort or its default natural order |
+| Orientation | Rotated EXIF fixtures display correctly and save upright with orientation 1 |
+| Lossless rotate | Block-aligned JPEG rotated and flipped is lossless (decoded pixels identical to a reference rotation); non-aligned fixtures show the trim notice with correct pixel counts |
+| Combined edits | Crop, mirror, resize, undo, redo, and save produce expected dimensions and content |
+| Format conversion | JPEG, PNG, and WebP outputs reopen and match the chosen options |
+| Transparency | Transparent content to JPEG requires a visible background choice |
+| Replace original | A recoverable original exists before the write; Restore returns the original bytes; a failure at each step leaves either the original or a complete replacement plus its recovery copy |
+| Recovery providers | Same scenario passes with the standalone store and with a Rewind test double |
+| Restore conflict | If the file changed after replacement, Restore does not overwrite it |
+| Viewer actions | Trash (restorable from Strider's Trash), copy, open with, wallpaper (visible on the Fellowship desktop), and slideshow work |
+| Unsaved changes | Handled before switching files, trashing, opening with, or closing |
+| Write failure | Simulated full disk, permission failure, and encoder failure preserve existing files |
+| Metadata | Each row of the save path table behaves as written, including GPS removal without colour change |
+| AI selection | Mask coordinates stay correct after zoom, crop, rotate, and resize |
+| AI sizing | Adapters with fixed output sizes and scaled regions composite correctly; pixels outside the feathered mask are unchanged; downscaled results show the detail notice |
+| AI alignment | A shifted or rotated mock result is corrected or rejected, never composited misaligned |
+| AI review | A candidate changes the document only after Accept and is reversible by Undo |
+| Stale AI result | A delayed response cannot overwrite a different image or newer revision |
+| AI error | Missing local model, missing credentials, rate limits, network loss, and invalid output leave local work intact; local failure never falls back to cloud |
+| Standalone build | Built without the `fellowship` feature, the app runs, saves, restores, and trashes on a stock Debian desktop |
+| Accessibility | Core workflows can be completed by keyboard with visible focus |
+
+Deterministic fixtures for local operations; mock adapters for AI sizing, failures, and revisions; a small human-reviewed photo set for erase quality. Routine tests never make paid AI calls.
+
+# Delivery phases and estimates
+
+Estimates are for one developer working with an AI assistant at the pace of recent fellowship-desktop work, in working weeks. They are planning figures only and are revised at the end of Phase 0. Nothing beyond Phase 0 starts without Chris's approval.
+
+| Phase | Work | Estimate | Gate |
+| --- | --- | --- | --- |
+| 0. Planning and verification | Ristretto coverage check in the VM; Strider handoff design; shared crate plan; crate layout; Rewind interface draft aligned with the system AI and Rewind plan; library choices for decode, lossless JPEG, metadata, colour; reference hardware recorded | 1–1.5 weeks | Chris approves the plan, coverage table, and library choices |
+| 1. Viewer foundation | Shared crate extracted from Strider; open, decode, orientation, zoom, fullscreen, filmstrip, Strider order and handoff, slideshow, trash, copy, open with, wallpaper, properties; TIFF and SVG viewing | 3–4 weeks | Viewer half of the coverage table demonstrated in the VM |
+| 2. Local editor and saving | Crop, rotate, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4–6 weeks | Editing and saving acceptance rows pass; metadata table verified |
+| 3. Local AI evaluation | Run candidate models on the photo set and the Dell; licence and packaging review; written report | 2–3 weeks (can overlap Phase 2) | Chris chooses the local model and whether a local generative backend is pursued |
+| 4. Smart erase | Selection tools, adapter interface, region/scale/align/composite pipeline, local backend package, candidate review, detail notice | 3–4 weeks | AI acceptance rows pass with the local backend |
+| 5. Cloud backend | One cloud adapter, disclosure, credentials (system AI service or standalone), billing-safe retry | 1.5–2 weeks | Cloud rows pass with mocks; one supervised live test |
+| 6. Release and replacement | Packaging (Westlight and the optional local model package on the apt feed), accessibility, performance on the Dell, full coverage demonstration | 1.5–2 weeks | Chris approves replacing Ristretto |
+
+Total: roughly 16–22 working weeks, or 14–20 with Phase 3 overlapping Phase 2. The first usable viewer-and-editor (Phases 0–2) is about 8–11.5 weeks.
+
+Dependencies outside Westlight:
+
+- **Rewind integration** depends on the Rewind service's Phase 2 (recovery engine). Until then Westlight ships with its own store, and the Rewind provider is added when the service's client interface is stable, estimated at about 1 week then.
+- **System AI service** integration for cloud credentials depends on that service's Phase 1. Until then the standalone cloud settings are used, or the cloud backend waits; Chris decides at Phase 5.
+
+# Open decisions
+
+Chris should settle these before the relevant phase:
+
+- Default for "Keep location" on Save copy (Phase 2).
+- Whether Ristretto's print feature, if confirmed, must be matched before replacement (Phase 0).
+- Standalone recovery store retention and size budget (Phase 2).
+- Local model choice and whether to pursue a local generative backend (end of Phase 3).
+- Initial cloud provider and acceptable per-edit cost; whether cloud waits for the system AI service (Phase 5).
+- HEIC and AVIF timing.
+- When Westlight moves to its own repository.
