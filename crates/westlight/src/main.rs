@@ -11,6 +11,7 @@
 mod actions;
 mod look;
 mod strider;
+mod ui;
 mod zoom;
 
 use std::collections::{HashMap, HashSet};
@@ -18,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{button, column, container, image, mouse_area, row, space, stack, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Task, Theme, keyboard, mouse, window};
+use iced::widget::{button, column, container, image, mouse_area, row, scrollable, space, stack, text};
+use iced::{Alignment, Color, Element, Font, Length, Point, Size, Subscription, Task, Theme, keyboard, mouse, window};
 use freedesktop_trash::Trashed;
 use westlight_core::{Decoded, Entry};
 
@@ -28,8 +29,12 @@ use actions::WallpaperFit;
 use zoom::Zoom;
 
 const APP_ID: &str = "org.fellowship.Westlight";
-const TOOLBAR: f32 = 46.0;
-const STATUS: f32 = 30.0;
+const TOOLBAR: f32 = 64.0;
+const STATUS: f32 = 60.0;
+/// The edit panel's width.
+const PANEL: f32 = 286.0;
+/// The space round the picture.
+const MARGIN: f32 = 18.0;
 /// How far one wheel notch pans a zoomed picture, in screen pixels.
 const WHEEL_PAN: f32 = 60.0;
 
@@ -94,6 +99,10 @@ struct App {
     /// The last picture moved to the Trash, its entry and where it was in
     /// the list, for Undo.
     trashed: Option<(Trashed, Entry, usize)>,
+    /// The edit panel is open.
+    editing: bool,
+    /// The ⋮ menu is open.
+    menu: bool,
     /// The wallpaper choice is open, with this fit picked (arrows move it,
     /// Enter takes it).
     choosing_fit: Option<usize>,
@@ -148,6 +157,11 @@ enum Message {
     SetWallpaper(WallpaperFit),
     Done(Result<String, String>),
     Dismiss,
+    ToggleEdit,
+    ToggleMenu,
+    Browse,
+    /// Something on screen that isn't built yet: say so, and when it comes.
+    NotYet(&'static str),
 }
 
 /// What the command line asked for: the pictures to go through and which
@@ -223,7 +237,7 @@ impl App {
     fn boot() -> (Self, Task<Message>) {
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         let (list, index, problem) = from_arguments(&args);
-        let size = Size::new(1000.0, 720.0);
+        let size = Size::new(1200.0, 780.0);
         let mut settings = window::Settings { size, min_size: Some(Size::new(420.0, 300.0)), ..Default::default() };
         settings.platform_specific.application_id = APP_ID.into();
         let (id, open) = window::open(settings);
@@ -247,6 +261,8 @@ impl App {
             notice: None,
             trashed: None,
             choosing_fit: None,
+            editing: false,
+            menu: false,
         };
         let load = app.show(index);
         (app, Task::batch([open.map(|_| Message::Opened), load]))
@@ -256,12 +272,16 @@ impl App {
         self.list.get(self.index)
     }
 
+    /// The room the picture has, inside its margin.
     fn canvas(&self) -> Size {
         if self.fullscreen {
-            self.window_size
-        } else {
-            Size::new(self.window_size.width, (self.window_size.height - TOOLBAR - STATUS).max(1.0))
+            return self.window_size;
         }
+        let panel = if self.editing { PANEL } else { 0.0 };
+        Size::new(
+            (self.window_size.width - panel - 2.0 * MARGIN).max(1.0),
+            (self.window_size.height - TOOLBAR - STATUS - 2.0 * MARGIN).max(1.0),
+        )
     }
 
     /// Show the picture at `index`, from the cache or by decoding it, and
@@ -410,6 +430,10 @@ impl App {
                 Task::none()
             }
             Message::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
+            Message::Escape if self.menu => {
+                self.menu = false;
+                Task::none()
+            }
             Message::Escape if self.choosing_fit.is_some() => {
                 self.choosing_fit = None;
                 Task::none()
@@ -462,13 +486,18 @@ impl App {
                 self.ctrl = modifiers.control();
                 Task::none()
             }
-            Message::Trash => self.trash(),
+            Message::Trash => {
+                self.menu = false;
+                self.trash()
+            }
             Message::Undo => self.undo_trash(),
             Message::Copy => {
+                self.menu = false;
                 let Some(entry) = self.current().filter(|_| matches!(self.shown, Shown::Ready(_))) else { return Task::none() };
                 Task::perform(actions::copy(entry.path.clone(), self.frame), Message::Done)
             }
             Message::ChooseFit => {
+                self.menu = false;
                 if actions::CAN_SET_WALLPAPER && matches!(self.shown, Shown::Ready(_)) {
                     self.choosing_fit = Some(0);
                 }
@@ -490,6 +519,29 @@ impl App {
             }
             Message::Dismiss => {
                 self.notice = None;
+                Task::none()
+            }
+            Message::ToggleEdit => {
+                self.editing = !self.editing;
+                Task::none()
+            }
+            Message::ToggleMenu => {
+                self.menu = !self.menu;
+                Task::none()
+            }
+            Message::Browse => {
+                let Some(dir) = self.current().and_then(|e| e.path.parent()).map(Path::to_path_buf) else { return Task::none() };
+                // The folder in the file manager (Strider, in FellowshipOS).
+                match std::process::Command::new("gio").arg("open").arg(&dir).spawn() {
+                    Ok(mut child) => {
+                        std::thread::spawn(move || child.wait());
+                    }
+                    Err(e) => self.notice = Some(Notice::bad(format!("The folder couldn't be opened: {e}"))),
+                }
+                Task::none()
+            }
+            Message::NotYet(what) => {
+                self.notice = Some(Notice::good(format!("{what} isn't built yet.")));
                 Task::none()
             }
             Message::Tick(generation) => {
@@ -567,37 +619,142 @@ impl App {
         if let Some(notice) = &self.notice {
             layers = layers.push(view_notice(notice));
         }
+        if self.menu && !self.fullscreen {
+            // A click anywhere else closes the menu.
+            layers = layers.push(mouse_area(space::horizontal().width(Length::Fill).height(Length::Fill)).on_press(Message::ToggleMenu));
+            layers = layers.push(self.view_menu());
+        }
         if let Some(picked) = self.choosing_fit {
             layers = layers.push(view_fit_choice(picked));
         }
         if self.fullscreen {
             return layers.into();
         }
-        column![self.view_toolbar(), layers, self.view_status()].into()
+        let middle: Element<'_, Message> =
+            if self.editing { row![self.view_panel(), layers].into() } else { layers.into() };
+        column![self.view_toolbar(), middle, self.view_status()].into()
     }
 
     fn view_toolbar(&self) -> Element<'_, Message> {
         let has_picture = self.picture_size().is_some();
-        let tool = |label: &'static str, message: Message, enabled: bool| {
-            button(text(label).size(14)).padding([6, 12]).style(tool_button).on_press_maybe(enabled.then_some(message))
+        let fitted = self.zoom == Zoom::Fit;
+        let percent = match (&self.shown, self.picture_size()) {
+            (Shown::Ready(_), Some(picture)) => format!("{:.0}%", self.zoom.scale(picture, self.canvas()) * 100.0),
+            _ => "\u{2013}".into(),
         };
-        let bar = row![
-            tool("‹ Previous", Message::Previous, self.index > 0),
-            tool("Next ›", Message::Next, self.index + 1 < self.list.len()),
-            space::horizontal(),
-            tool("−", Message::ZoomOut, has_picture),
-            tool("Fit", Message::Fit, has_picture && self.zoom != Zoom::Fit),
-            tool("100%", Message::Actual, has_picture && self.zoom != Zoom::Scale(1.0)),
-            tool("+", Message::ZoomIn, has_picture),
-            space::horizontal(),
-            tool("Copy", Message::Copy, has_picture),
-            tool("Set as Wallpaper", Message::ChooseFit, has_picture && actions::CAN_SET_WALLPAPER),
-            tool("Trash", Message::Trash, self.current().is_some()),
-            tool("Fullscreen", Message::ToggleFullscreen, true),
+        let left = row![
+            labelled("folder", "Browse", self.current().is_some(), Message::Browse, ui::quiet),
+            icon_button("previous", self.index > 0, Message::Previous),
+            icon_button("next", self.index + 1 < self.list.len(), Message::Next),
+            rule(),
         ]
-        .spacing(6)
+        .spacing(10)
         .align_y(Alignment::Center);
-        container(bar).padding([6, 10]).height(TOOLBAR).width(Length::Fill).style(bar_style).into()
+        let fit = button(text("Fit").size(16).width(48).align_x(Alignment::Center))
+            .padding([8, 10])
+            .style(if fitted { ui::gold } else { ui::quiet })
+            .on_press_maybe(has_picture.then_some(Message::Fit));
+        let zoom = row![
+            fit,
+            icon_button("minus", has_picture, Message::ZoomOut),
+            text(percent).size(16).width(64).align_x(Alignment::Center),
+            icon_button("plus", has_picture, Message::ZoomIn),
+            rule(),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+        let edit = labelled("edit", "Edit", true, Message::ToggleEdit, if self.editing { ui::gold } else { ui::outlined });
+        let right = row![edit, icon_button("fullscreen", true, Message::ToggleFullscreen), icon_button("more", true, Message::ToggleMenu)]
+            .spacing(14)
+            .align_y(Alignment::Center);
+        let bar = row![left, space::horizontal(), zoom, space::horizontal(), right].align_y(Alignment::Center);
+        container(bar).padding([0, 20]).height(TOOLBAR).width(Length::Fill).align_y(Alignment::Center).style(ui::bar).into()
+    }
+
+    /// The edit panel, as in Chris's mockup. Only what is built works; the
+    /// rest says so when chosen (editing is spec phase 2).
+    fn view_panel(&self) -> Element<'_, Message> {
+        let l = look::look();
+        let heading = |words: &'static str| text(words).size(16).color(l.muted);
+        let item = |icon: &'static str, words: &'static str| -> Element<'_, Message> {
+            let line = row![ui::icon(icon, 20.0, l.muted), text(words).size(17).color(l.muted)].spacing(16).align_y(Alignment::Center);
+            button(line).padding([8, 18]).width(Length::Fill).style(ui::quiet).on_press(Message::NotYet(words)).into()
+        };
+        let ask = {
+            let badge = container(text("Local").size(13)).padding([3, 8]).style(ui::badge);
+            let line = row![ui::icon("ask", 20.0, l.muted), text("Ask AI").size(17).color(l.muted), space::horizontal(), badge]
+                .spacing(16)
+                .align_y(Alignment::Center);
+            button(line).padding([8, 18]).width(Length::Fill).style(ui::quiet).on_press(Message::NotYet("Ask AI"))
+        };
+        let tile = |icon: &'static str, words: &'static str, message: Message| {
+            let line = row![ui::icon(icon, 20.0, ui::ink(false)), text(words).size(17)].spacing(10).align_y(Alignment::Center);
+            button(container(line).center_x(Length::Fill)).padding([10, 8]).width(Length::Fill).style(ui::tile).on_press(message)
+        };
+        let semibold = Font { weight: iced::font::Weight::Semibold, ..look::font() };
+        let tools = column![
+            heading("Transform"),
+            column![
+                item("rotate-left", "Rotate left"),
+                item("rotate-right", "Rotate right"),
+                item("flip", "Flip"),
+                item("crop", "Crop"),
+                item("resize", "Resize"),
+            ],
+            hrule(),
+            heading("Adjust"),
+            column![item("light", "Light and color"), item("straighten", "Straighten")],
+            hrule(),
+            heading("Tools"),
+            column![item("erase", "Smart erase"), item("annotate", "Annotate"), ask],
+        ]
+        .spacing(10);
+        // The tools scroll in a short window; the heading and Undo stay put.
+        let body = column![
+            text("Edit image").size(24).font(semibold),
+            scrollable(tools).height(Length::Fill),
+            text("Editing comes in the next phase; these say so for now.").size(13).color(l.muted),
+            row![tile("undo", "Undo", Message::NotYet("Undo for edits")), tile("redo", "Redo", Message::NotYet("Redo"))].spacing(12),
+        ]
+        .spacing(12)
+        .padding([22, 18]);
+        container(body).width(PANEL).height(Length::Fill).style(ui::panel).into()
+    }
+
+    /// The ⋮ menu, under its button.
+    fn view_menu(&self) -> Element<'_, Message> {
+        let has_picture = matches!(self.shown, Shown::Ready(_));
+        let entry = |icon: &'static str, words: &'static str, keys: &'static str, message: Option<Message>, built: bool| {
+            let l = look::look();
+            let colour = if !built { l.muted } else { ui::ink(message.is_some()) };
+            let line = row![
+                ui::icon(icon, 18.0, colour),
+                text(words).size(15).color(colour),
+                space::horizontal(),
+                text(keys).size(13).color(l.muted),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            button(line).padding([8, 12]).width(Length::Fill).style(ui::quiet).on_press_maybe(message)
+        };
+        let items = column![
+            entry("copy", "Copy", "Ctrl+C", has_picture.then_some(Message::Copy), true),
+            entry(
+                "wallpaper",
+                "Set as Wallpaper\u{2026}",
+                "",
+                (has_picture && actions::CAN_SET_WALLPAPER).then_some(Message::ChooseFit),
+                true
+            ),
+            entry("trash", "Move to Trash", "Delete", self.current().is_some().then_some(Message::Trash), true),
+            entry("open-with", "Open With\u{2026}", "", Some(Message::NotYet("Open With")), false),
+            entry("slideshow", "Slideshow", "", Some(Message::NotYet("Slideshow")), false),
+            entry("properties", "Properties", "", Some(Message::NotYet("Properties")), false),
+        ]
+        .spacing(2)
+        .width(250);
+        let card = container(items).padding(6).style(ui::card);
+        container(card).padding([6, 14]).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).into()
     }
 
     fn view_canvas(&self) -> Element<'_, Message> {
@@ -607,14 +764,16 @@ impl App {
                 let why = self.problem.clone().unwrap_or_else(|| "Open a picture from Strider to see it here.".into());
                 message(why, l.muted)
             }
-            Shown::Loading => message("Opening…".into(), l.muted),
+            Shown::Loading => message("Opening\u{2026}".into(), l.muted),
             Shown::Failed(why) => message(why.clone(), l.bad),
             Shown::Ready(loaded) => {
                 let handle = loaded.frames[self.frame.min(loaded.frames.len() - 1)].0.clone();
                 let picture = loaded.size();
+                let radius = if self.fullscreen { 0.0 } else { 6.0 };
                 match self.zoom {
                     Zoom::Fit => image(handle)
                         .content_fit(iced::ContentFit::ScaleDown)
+                        .border_radius(radius)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .into(),
@@ -627,7 +786,8 @@ impl App {
                                 .width(drawn.width)
                                 .height(drawn.height)
                                 .content_fit(iced::ContentFit::Fill)
-                                .filter_method(filter),
+                                .filter_method(filter)
+                                .border_radius(radius),
                         )
                         .center(Length::Fill)
                         .into()
@@ -635,14 +795,8 @@ impl App {
                 }
             }
         };
-        let fullscreen = self.fullscreen;
-        let area = container(body).width(Length::Fill).height(Length::Fill).style(move |_: &Theme| {
-            let l = look::look();
-            container::Style {
-                background: Some(Background::Color(if fullscreen { Color::BLACK } else { l.sunk })),
-                ..Default::default()
-            }
-        });
+        let margin = if self.fullscreen { 0.0 } else { MARGIN };
+        let area = container(body).padding(margin).width(Length::Fill).height(Length::Fill).style(ui::canvas(self.fullscreen));
         mouse_area(area)
             .on_press(Message::Press)
             .on_release(Message::Release)
@@ -659,33 +813,41 @@ impl App {
 
     fn view_status(&self) -> Element<'_, Message> {
         let l = look::look();
-        let mut parts: Vec<Element<'_, Message>> = Vec::new();
+        let mut facts: Vec<Element<'_, Message>> = Vec::new();
         if let Some(entry) = self.current() {
-            parts.push(text(entry.name.clone()).size(13).into());
-            parts.push(muted(format!("{} of {}", self.index + 1, self.list.len())));
+            facts.push(fact(format!("{} of {}", self.index + 1, self.list.len())));
             if let Shown::Ready(loaded) = &self.shown {
                 let (w, h) = loaded.stated_size.unwrap_or((loaded.width, loaded.height));
-                parts.push(muted(format!("{w} × {h}")));
+                facts.push(fact(format!("{w} \u{00d7} {h}")));
                 let kind = if loaded.frames.len() > 1 {
-                    format!("{}, animated ({} frames)", entry.format.label(), loaded.frames.len())
+                    format!("{}, animated", entry.format.label())
                 } else {
                     entry.format.label().to_string()
                 };
-                parts.push(muted(kind));
-                parts.push(muted(size_text(entry.size)));
-                let scale = self.zoom.scale(loaded.size(), self.canvas());
-                let zoom = match self.zoom {
-                    Zoom::Fit => format!("Fit ({:.0}%)", scale * 100.0),
-                    Zoom::Scale(_) => format!("{:.0}%", scale * 100.0),
-                };
-                parts.push(muted(zoom));
+                facts.push(fact(kind));
+                facts.push(fact(size_text(entry.size)));
                 if let Some(note) = &loaded.note {
-                    parts.push(text(note.clone()).size(13).color(l.warning).into());
+                    facts.push(text(note.clone()).size(15).color(l.warning).into());
                 }
             }
         }
-        let bar = iced::widget::Row::from_vec(parts).spacing(18).align_y(Alignment::Center);
-        container(bar).padding([0, 12]).height(STATUS).width(Length::Fill).align_y(Alignment::Center).style(bar_style).into()
+        let facts = iced::widget::Row::from_vec(facts).spacing(28).align_y(Alignment::Center);
+        let has_picture = matches!(self.shown, Shown::Ready(_));
+        let changes = text(if has_picture { "No changes" } else { "" }).size(16);
+        let save = button(text("Save copy").size(16)).padding([8, 16]).style(ui::outlined).on_press_maybe(
+            has_picture.then_some(Message::NotYet("Saving a copy")),
+        );
+        let more = button(ui::icon("down", 18.0, if has_picture { l.accent } else { ui::disabled(l.accent) }))
+            .padding([9, 10])
+            .style(ui::outlined)
+            .on_press_maybe(has_picture.then_some(Message::NotYet("Replace original")));
+        let bar = row![
+            container(facts).width(Length::FillPortion(2)),
+            container(changes).center_x(Length::FillPortion(1)),
+            container(row![save, more].spacing(10)).align_right(Length::FillPortion(2)),
+        ]
+        .align_y(Alignment::Center);
+        container(bar).padding([0, 18]).height(STATUS).width(Length::Fill).align_y(Alignment::Center).style(ui::bar).into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -710,18 +872,10 @@ fn view_notice(notice: &Notice) -> Element<'_, Message> {
         .spacing(12)
         .align_y(Alignment::Center);
     if notice.undo {
-        line = line.push(button(text("Undo").size(14)).padding([4, 12]).style(tool_button).on_press(Message::Undo));
+        line = line.push(button(text("Undo").size(14)).padding([4, 12]).style(ui::outlined).on_press(Message::Undo));
     }
-    line = line.push(button(text("\u{00d7}").size(16)).padding([2, 10]).style(tool_button).on_press(Message::Dismiss));
-    let card = container(line).padding([8, 14]).style(|_: &Theme| {
-        let l = look::look();
-        container::Style {
-            background: Some(Background::Color(l.surface)),
-            border: Border { color: l.border, width: 1.0, radius: 10.0.into() },
-            text_color: Some(l.text),
-            ..Default::default()
-        }
-    });
+    line = line.push(button(ui::icon("close", 16.0, l.muted)).padding(6).style(ui::quiet).on_press(Message::Dismiss));
+    let card = container(line).padding([8, 14]).style(ui::card);
     container(card).padding(16).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::End).into()
 }
 
@@ -729,21 +883,13 @@ fn view_notice(notice: &Notice) -> Element<'_, Message> {
 fn view_fit_choice<'a>(picked: usize) -> Element<'a, Message> {
     let mut choices = column![text("Set as wallpaper").size(16)].spacing(10).width(260);
     for (i, fit) in WallpaperFit::ALL.into_iter().enumerate() {
-        let style = if i == picked { picked_button } else { tool_button };
+        let style = if i == picked { ui::gold } else { ui::quiet };
         choices = choices.push(
             button(text(fit.words()).size(14)).padding([8, 12]).width(Length::Fill).style(style).on_press(Message::SetWallpaper(fit)),
         );
     }
-    choices = choices.push(button(text("Cancel").size(14)).padding([8, 12]).style(tool_button).on_press(Message::Escape));
-    let card = container(choices).padding(18).style(|_: &Theme| {
-        let l = look::look();
-        container::Style {
-            background: Some(Background::Color(l.surface)),
-            border: Border { color: l.border, width: 1.0, radius: 12.0.into() },
-            text_color: Some(l.text),
-            ..Default::default()
-        }
-    });
+    choices = choices.push(button(text("Cancel").size(14)).padding([8, 12]).style(ui::quiet).on_press(Message::Escape));
+    let card = container(choices).padding(18).style(ui::card);
     container(card).center(Length::Fill).into()
 }
 
@@ -773,6 +919,7 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
             "0" => Message::Fit,
             "1" => Message::Actual,
             "f" => Message::ToggleFullscreen,
+            "e" => Message::ToggleEdit,
             _ => return None,
         },
         _ => return None,
@@ -798,10 +945,6 @@ fn message<'a>(words: String, colour: Color) -> Element<'a, Message> {
     container(text(words).size(15).color(colour).align_x(Alignment::Center)).padding(24).center(Length::Fill).into()
 }
 
-fn muted<'a>(words: String) -> Element<'a, Message> {
-    text(words).size(13).color(look::look().muted).into()
-}
-
 fn theme(_: &App, _: window::Id) -> Theme {
     let l = look::look();
     Theme::custom(
@@ -810,41 +953,38 @@ fn theme(_: &App, _: window::Id) -> Theme {
     )
 }
 
-fn bar_style(_: &Theme) -> container::Style {
-    let l = look::look();
-    container::Style {
-        background: Some(Background::Color(l.surface)),
-        border: Border { color: l.border, width: 0.0, radius: 0.0.into() },
-        text_color: Some(l.text),
-        ..Default::default()
-    }
+/// An icon-only toolbar button.
+fn icon_button<'a>(name: &'static str, enabled: bool, message: Message) -> Element<'a, Message> {
+    button(ui::icon(name, 22.0, ui::ink(enabled))).padding(9).style(ui::quiet).on_press_maybe(enabled.then_some(message)).into()
 }
 
-fn tool_button(_: &Theme, status: button::Status) -> button::Style {
+/// A toolbar button with an icon and words.
+fn labelled<'a>(
+    name: &'static str,
+    words: &'static str,
+    enabled: bool,
+    message: Message,
+    style: fn(&Theme, button::Status) -> button::Style,
+) -> Element<'a, Message> {
     let l = look::look();
-    let (background, colour) = match status {
-        button::Status::Hovered => (Some(Background::Color(l.bg)), l.text),
-        button::Status::Pressed => (Some(Background::Color(l.sunk)), l.text),
-        button::Status::Disabled => (None, Color { a: 0.45, ..l.muted }),
-        button::Status::Active => (None, l.text),
-    };
-    button::Style {
-        background,
-        text_color: colour,
-        border: Border { color: l.border, width: 0.0, radius: 6.0.into() },
-        ..Default::default()
-    }
+    let gold = std::ptr::fn_addr_eq(style, ui::gold as fn(&Theme, button::Status) -> button::Style);
+    let ink = if gold { l.accent_text } else if std::ptr::fn_addr_eq(style, ui::outlined as fn(&Theme, button::Status) -> button::Style) { l.accent } else { ui::ink(enabled) };
+    let line = row![ui::icon(name, 20.0, ink), text(words).size(17)].spacing(10).align_y(Alignment::Center);
+    button(line).padding([8, 14]).style(style).on_press_maybe(enabled.then_some(message)).into()
 }
 
-/// The choice the arrows are on.
-fn picked_button(theme: &Theme, status: button::Status) -> button::Style {
-    let l = look::look();
-    button::Style {
-        background: Some(Background::Color(l.accent)),
-        text_color: l.bg,
-        border: Border { color: l.accent, width: 1.0, radius: 6.0.into() },
-        ..tool_button(theme, status)
-    }
+/// The upright line between toolbar groups.
+fn rule<'a>() -> Element<'a, Message> {
+    container(space::horizontal().width(1).height(32)).style(ui::divider).into()
+}
+
+/// The line between the panel's sections.
+fn hrule<'a>() -> Element<'a, Message> {
+    container(space::horizontal().width(Length::Fill).height(1)).style(ui::divider).into()
+}
+
+fn fact<'a>(words: String) -> Element<'a, Message> {
+    text(words).size(16).into()
 }
 
 fn main() -> iced::Result {

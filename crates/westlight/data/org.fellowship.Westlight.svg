@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><defs>
+ <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+  <stop stop-color="#344A3D"/><stop offset="1" stop-color="#1E2E27"/>
+ </linearGradient>
+ <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+  <stop stop-color="#F0D792"/><stop offset="1" stop-color="#BC9347"/>
+ </linearGradient>
+</defs>
+<rect x="8" y="8" width="240" height="240" rx="54" fill="url(#tile)"/>
+<rect x="9" y="9" width="238" height="238" rx="53" fill="none" stroke="#57705B" stroke-width="2"/>
+<!-- The sun going down behind the western ridge: Westlight. -->
+<path d="M84 160a44 44 0 0 1 88 0Z" fill="url(#metal)"/>
+<g fill="none" stroke="url(#metal)" stroke-width="10" stroke-linecap="round">
+ <path d="M128 72v18M70 98l13 13M186 98l-13 13M48 140h18M208 140h-18"/>
+</g>
+<path d="M40 182l42-30 26 18 34-28 34 24 40-14v28H40Z" fill="#1E2E27" stroke="url(#metal)" stroke-width="8" stroke-linejoin="round"/>
+</svg>
