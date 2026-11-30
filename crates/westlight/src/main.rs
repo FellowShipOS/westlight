@@ -4,8 +4,11 @@
 //! or several pictures; go through them in Strider's order; zoom, pan and go
 //! fullscreen; play animated GIF and WebP. Decoding happens off the window's
 //! thread, tagged with the file it was for, so a slow picture can never
-//! replace the one now shown. The neighbours are decoded ahead.
+//! replace the one now shown. The neighbours are decoded ahead. Delete
+//! moves a picture to the Trash (with Undo), Ctrl+C copies it, and it can be
+//! set as the desktop's wallpaper.
 
+mod actions;
 mod look;
 mod strider;
 mod zoom;
@@ -15,9 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{button, column, container, image, mouse_area, row, space, text};
+use iced::widget::{button, column, container, image, mouse_area, row, space, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Task, Theme, keyboard, mouse, window};
+use freedesktop_trash::Trashed;
 use westlight_core::{Decoded, Entry};
+
+use actions::WallpaperFit;
 
 use zoom::Zoom;
 
@@ -36,6 +42,8 @@ struct Loaded {
     note: Option<String>,
     /// A drawing's own size, when it is drawn at another (SVG).
     stated_size: Option<(u32, u32)>,
+    /// Shown turned by its orientation tag.
+    turned: bool,
 }
 
 impl std::fmt::Debug for Loaded {
@@ -81,6 +89,32 @@ struct App {
     animation: u64,
     /// A message for the whole app, such as a folder that couldn't be read.
     problem: Option<String>,
+    /// What the last action did, shown over the bottom of the picture.
+    notice: Option<Notice>,
+    /// The last picture moved to the Trash, its entry and where it was in
+    /// the list, for Undo.
+    trashed: Option<(Trashed, Entry, usize)>,
+    /// The wallpaper choice is open, with this fit picked (arrows move it,
+    /// Enter takes it).
+    choosing_fit: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct Notice {
+    words: String,
+    bad: bool,
+    /// Offer Undo (after moving to the Trash).
+    undo: bool,
+}
+
+impl Notice {
+    fn good(words: String) -> Self {
+        Notice { words, bad: false, undo: false }
+    }
+
+    fn bad(words: String) -> Self {
+        Notice { words, bad: true, undo: false }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +140,14 @@ enum Message {
     Scrolled(mouse::ScrollDelta),
     Modifiers(keyboard::Modifiers),
     Tick(u64),
+    Trash,
+    Undo,
+    Copy,
+    ChooseFit,
+    Enter,
+    SetWallpaper(WallpaperFit),
+    Done(Result<String, String>),
+    Dismiss,
 }
 
 /// What the command line asked for: the pictures to go through and which
@@ -171,7 +213,7 @@ async fn decode(path: PathBuf) -> Result<Arc<Loaded>, String> {
                 .map(|f| (image::Handle::from_rgba(f.picture.width, f.picture.height, f.picture.rgba), f.delay))
                 .collect(),
         };
-        Ok(Arc::new(Loaded { width, height, frames, note: opened.note, stated_size: opened.stated_size }))
+        Ok(Arc::new(Loaded { width, height, frames, note: opened.note, stated_size: opened.stated_size, turned: opened.turned }))
     })
     .await
     .unwrap_or_else(|e| Err(format!("Westlight stopped while reading this picture: {e}")))
@@ -202,6 +244,9 @@ impl App {
             frame: 0,
             animation: 0,
             problem,
+            notice: None,
+            trashed: None,
+            choosing_fit: None,
         };
         let load = app.show(index);
         (app, Task::batch([open.map(|_| Message::Opened), load]))
@@ -300,6 +345,21 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // While the wallpaper choice is open, the arrows and Enter are its.
+        if let Some(picked) = self.choosing_fit {
+            let last = WallpaperFit::ALL.len() - 1;
+            match message {
+                Message::Next => self.choosing_fit = Some((picked + 1).min(last)),
+                Message::Previous => self.choosing_fit = Some(picked.saturating_sub(1)),
+                Message::Enter => return self.update(Message::SetWallpaper(WallpaperFit::ALL[picked])),
+                Message::Escape | Message::SetWallpaper(_) | Message::Quit | Message::Closed | Message::Resized(_) => {}
+                Message::Decoded(..) | Message::Tick(_) | Message::Done(_) | Message::Modifiers(_) => {}
+                _ => return Task::none(),
+            }
+            if matches!(message, Message::Next | Message::Previous) {
+                return Task::none();
+            }
+        }
         match message {
             Message::Opened => Task::none(),
             Message::Decoded(path, result) => {
@@ -350,6 +410,10 @@ impl App {
                 Task::none()
             }
             Message::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
+            Message::Escape if self.choosing_fit.is_some() => {
+                self.choosing_fit = None;
+                Task::none()
+            }
             Message::Escape if self.fullscreen => self.set_fullscreen(false),
             Message::Escape => Task::none(),
             Message::Quit => iced::exit(),
@@ -398,14 +462,95 @@ impl App {
                 self.ctrl = modifiers.control();
                 Task::none()
             }
+            Message::Trash => self.trash(),
+            Message::Undo => self.undo_trash(),
+            Message::Copy => {
+                let Some(entry) = self.current().filter(|_| matches!(self.shown, Shown::Ready(_))) else { return Task::none() };
+                Task::perform(actions::copy(entry.path.clone(), self.frame), Message::Done)
+            }
+            Message::ChooseFit => {
+                if actions::CAN_SET_WALLPAPER && matches!(self.shown, Shown::Ready(_)) {
+                    self.choosing_fit = Some(0);
+                }
+                Task::none()
+            }
+            Message::Enter => Task::none(),
+            Message::SetWallpaper(fit) => {
+                self.choosing_fit = None;
+                let (Some(entry), Shown::Ready(loaded)) = (self.current(), &self.shown) else { return Task::none() };
+                let job = actions::set_wallpaper(entry.path.clone(), entry.format, loaded.turned, self.frame, fit);
+                Task::perform(job, Message::Done)
+            }
+            Message::Done(outcome) => {
+                self.notice = Some(match outcome {
+                    Ok(words) => Notice::good(words),
+                    Err(why) => Notice::bad(why),
+                });
+                Task::none()
+            }
+            Message::Dismiss => {
+                self.notice = None;
+                Task::none()
+            }
             Message::Tick(generation) => {
                 if generation != self.animation {
                     return Task::none();
                 }
                 if let Shown::Ready(loaded) = &self.shown {
                     self.frame = (self.frame + 1) % loaded.frames.len().max(1);
+                    tracing::debug!(frame = self.frame, "animation frame");
                 }
                 self.start_animation()
+            }
+        }
+    }
+
+    /// Move the picture shown to the Trash and show the next one (or the
+    /// one before, at the end). Recoverable, so no question first; the
+    /// notice offers Undo.
+    fn trash(&mut self) -> Task<Message> {
+        let Some(entry) = self.current().cloned() else { return Task::none() };
+        match freedesktop_trash::trash(&entry.path) {
+            Ok(item) => {
+                let index = self.index;
+                self.list.remove(index);
+                self.cache.remove(&entry.path);
+                self.notice = Some(Notice {
+                    words: format!("\u{201c}{}\u{201d} is in the Trash.", entry.name),
+                    bad: false,
+                    undo: true,
+                });
+                self.trashed = Some((item, entry, index));
+                if self.list.is_empty() {
+                    self.shown = Shown::Nothing;
+                    self.problem = Some("There are no more pictures here.".into());
+                    self.animation += 1;
+                    Task::none()
+                } else {
+                    self.show(index.min(self.list.len() - 1))
+                }
+            }
+            Err(why) => {
+                self.notice = Some(Notice::bad(why));
+                Task::none()
+            }
+        }
+    }
+
+    /// Put the last trashed picture back where it was, and show it.
+    fn undo_trash(&mut self) -> Task<Message> {
+        let Some((item, entry, index)) = self.trashed.take() else { return Task::none() };
+        match freedesktop_trash::restore(&item) {
+            Ok(_) => {
+                let index = index.min(self.list.len());
+                self.notice = Some(Notice::good(format!("\u{201c}{}\u{201d} is back.", entry.name)));
+                self.list.insert(index, entry);
+                self.problem = None;
+                self.show(index)
+            }
+            Err(why) => {
+                self.notice = Some(Notice::bad(why));
+                Task::none()
             }
         }
     }
@@ -418,11 +563,17 @@ impl App {
     }
 
     fn view(&self, _: window::Id) -> Element<'_, Message> {
-        let canvas = self.view_canvas();
-        if self.fullscreen {
-            return canvas;
+        let mut layers = stack![self.view_canvas()].width(Length::Fill).height(Length::Fill);
+        if let Some(notice) = &self.notice {
+            layers = layers.push(view_notice(notice));
         }
-        column![self.view_toolbar(), canvas, self.view_status()].into()
+        if let Some(picked) = self.choosing_fit {
+            layers = layers.push(view_fit_choice(picked));
+        }
+        if self.fullscreen {
+            return layers.into();
+        }
+        column![self.view_toolbar(), layers, self.view_status()].into()
     }
 
     fn view_toolbar(&self) -> Element<'_, Message> {
@@ -439,6 +590,9 @@ impl App {
             tool("100%", Message::Actual, has_picture && self.zoom != Zoom::Scale(1.0)),
             tool("+", Message::ZoomIn, has_picture),
             space::horizontal(),
+            tool("Copy", Message::Copy, has_picture),
+            tool("Set as Wallpaper", Message::ChooseFit, has_picture && actions::CAN_SET_WALLPAPER),
+            tool("Trash", Message::Trash, self.current().is_some()),
             tool("Fullscreen", Message::ToggleFullscreen, true),
         ]
         .spacing(6)
@@ -548,6 +702,51 @@ impl App {
     }
 }
 
+/// What the last action did, over the bottom of the picture, with Undo
+/// after a move to the Trash.
+fn view_notice(notice: &Notice) -> Element<'_, Message> {
+    let l = look::look();
+    let mut line = row![text(notice.words.clone()).size(14).color(if notice.bad { l.bad } else { l.text })]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    if notice.undo {
+        line = line.push(button(text("Undo").size(14)).padding([4, 12]).style(tool_button).on_press(Message::Undo));
+    }
+    line = line.push(button(text("\u{00d7}").size(16)).padding([2, 10]).style(tool_button).on_press(Message::Dismiss));
+    let card = container(line).padding([8, 14]).style(|_: &Theme| {
+        let l = look::look();
+        container::Style {
+            background: Some(Background::Color(l.surface)),
+            border: Border { color: l.border, width: 1.0, radius: 10.0.into() },
+            text_color: Some(l.text),
+            ..Default::default()
+        }
+    });
+    container(card).padding(16).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::End).into()
+}
+
+/// The wallpaper's fit, asked before setting it.
+fn view_fit_choice<'a>(picked: usize) -> Element<'a, Message> {
+    let mut choices = column![text("Set as wallpaper").size(16)].spacing(10).width(260);
+    for (i, fit) in WallpaperFit::ALL.into_iter().enumerate() {
+        let style = if i == picked { picked_button } else { tool_button };
+        choices = choices.push(
+            button(text(fit.words()).size(14)).padding([8, 12]).width(Length::Fill).style(style).on_press(Message::SetWallpaper(fit)),
+        );
+    }
+    choices = choices.push(button(text("Cancel").size(14)).padding([8, 12]).style(tool_button).on_press(Message::Escape));
+    let card = container(choices).padding(18).style(|_: &Theme| {
+        let l = look::look();
+        container::Style {
+            background: Some(Background::Color(l.surface)),
+            border: Border { color: l.border, width: 1.0, radius: 12.0.into() },
+            text_color: Some(l.text),
+            ..Default::default()
+        }
+    });
+    container(card).center(Length::Fill).into()
+}
+
 fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
     use keyboard::key::Named;
     Some(match key.as_ref() {
@@ -557,8 +756,12 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
         keyboard::Key::Named(Named::End) => Message::Last,
         keyboard::Key::Named(Named::F11) => Message::ToggleFullscreen,
         keyboard::Key::Named(Named::Escape) => Message::Escape,
+        keyboard::Key::Named(Named::Delete) => Message::Trash,
+        keyboard::Key::Named(Named::Enter) => Message::Enter,
         keyboard::Key::Character(c) if modifiers.command() => match c {
             "q" | "w" => Message::Quit,
+            "c" => Message::Copy,
+            "z" => Message::Undo,
             "0" => Message::Fit,
             "=" | "+" => Message::ZoomIn,
             "-" => Message::ZoomOut,
@@ -633,6 +836,17 @@ fn tool_button(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// The choice the arrows are on.
+fn picked_button(theme: &Theme, status: button::Status) -> button::Style {
+    let l = look::look();
+    button::Style {
+        background: Some(Background::Color(l.accent)),
+        text_color: l.bg,
+        border: Border { color: l.accent, width: 1.0, radius: 6.0.into() },
+        ..tool_button(theme, status)
+    }
+}
+
 fn main() -> iced::Result {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     iced::daemon(App::boot, App::update, App::view)
@@ -694,5 +908,7 @@ mod tests {
         assert!(matches!(key_message(&keyboard::Key::Character("1".into()), none), Some(Message::Actual)));
         assert!(matches!(key_message(&keyboard::Key::Character("q".into()), keyboard::Modifiers::CTRL), Some(Message::Quit)));
         assert!(key_message(&keyboard::Key::Character("q".into()), none).is_none());
+        assert!(matches!(key_message(&named(Named::Delete), none), Some(Message::Trash)));
+        assert!(matches!(key_message(&keyboard::Key::Character("c".into()), keyboard::Modifiers::CTRL), Some(Message::Copy)));
     }
 }

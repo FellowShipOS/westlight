@@ -31,6 +31,18 @@ pub struct Picture {
     pub rgba: Vec<u8>,
 }
 
+impl Picture {
+    /// The picture as a PNG file's bytes.
+    pub fn png(&self) -> Result<Vec<u8>, String> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(&self.rgba, self.width, self.height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("The picture couldn't be made into a PNG: {e}"))?;
+        Ok(out)
+    }
+}
+
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Picture({}×{})", self.width, self.height)
@@ -67,6 +79,9 @@ pub struct Opened {
     pub note: Option<String>,
     /// A drawing's own size, when it is drawn at another (SVG).
     pub stated_size: Option<(u32, u32)>,
+    /// Whether the file's orientation tag turned it to show it upright, so
+    /// a program that ignores the tag would show it the wrong way round.
+    pub turned: bool,
 }
 
 pub fn decode(path: &Path) -> Result<Opened, String> {
@@ -107,14 +122,19 @@ fn still(path: &Path) -> Result<Opened, String> {
     if let Some(why) = too_big(width, height) {
         return Err(why);
     }
-    let orientation = decoder.orientation().ok();
+    let orientation = decoder.orientation().ok().filter(|o| *o != image::metadata::Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder).map_err(readable)?;
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
     let rgba = image.into_rgba8();
     let (width, height) = rgba.dimensions();
-    Ok(Opened { decoded: Decoded::Still(Picture { width, height, rgba: rgba.into_raw() }), note: None, stated_size: None })
+    Ok(Opened {
+        decoded: Decoded::Still(Picture { width, height, rgba: rgba.into_raw() }),
+        note: None,
+        stated_size: None,
+        turned: orientation.is_some(),
+    })
 }
 
 /// The frames of an animated GIF or WebP; `None` when it has only one.
@@ -151,7 +171,7 @@ fn animation(path: &Path, format: Format) -> Result<Option<Opened>, String> {
             Ok(frame) => frame,
             // A damaged later frame: play what came before it.
             Err(e) if !out.is_empty() => {
-                return Ok(Some(Opened { decoded: animated(out), note: Some(format!("Only the first frames could be read: {e}")), stated_size: None }));
+                return Ok(Some(Opened { decoded: animated(out), note: Some(format!("Only the first frames could be read: {e}")), stated_size: None, turned: false }));
             }
             Err(e) => return Err(readable(e)),
         };
@@ -165,13 +185,14 @@ fn animation(path: &Path, format: Format) -> Result<Option<Opened>, String> {
     }
     match out.len() {
         0 => Err("This picture has no frames to show.".into()),
-        1 => Ok(Some(Opened { decoded: Decoded::Still(out.remove(0).picture), note: None, stated_size: None })),
+        1 => Ok(Some(Opened { decoded: Decoded::Still(out.remove(0).picture), note: None, stated_size: None, turned: false })),
         _ if over_budget => Ok(Some(Opened {
             decoded: Decoded::Still(out.remove(0).picture),
             note: Some("This animation is too large to play; its first frame is shown.".into()),
             stated_size: None,
+            turned: false,
         })),
-        _ => Ok(Some(Opened { decoded: animated(out), note: None, stated_size: None })),
+        _ => Ok(Some(Opened { decoded: animated(out), note: None, stated_size: None, turned: false })),
     }
 }
 
@@ -200,7 +221,7 @@ fn svg(path: &Path) -> Result<Opened, String> {
         rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
     let stated = (size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32);
-    Ok(Opened { decoded: Decoded::Still(Picture { width, height, rgba }), note: None, stated_size: Some(stated) })
+    Ok(Opened { decoded: Decoded::Still(Picture { width, height, rgba }), note: None, stated_size: Some(stated), turned: false })
 }
 
 #[cfg(test)]
@@ -224,6 +245,12 @@ mod tests {
         let Decoded::Still(p) = opened.decoded else { panic!("still") };
         assert_eq!((p.width, p.height), (2, 1));
         assert_eq!(&p.rgba[4..8], &[255, 0, 0, 255]);
+        assert!(!opened.turned);
+        // And back out as a PNG with the same pixels.
+        let again = temp("again.png");
+        std::fs::write(&again, p.png().unwrap()).unwrap();
+        let Decoded::Still(q) = decode(&again).unwrap().decoded else { panic!("still") };
+        assert_eq!(q.rgba, p.rgba);
     }
 
     #[test]
@@ -243,7 +270,9 @@ mod tests {
         tagged.extend_from_slice(&jpeg[2..]);
         let path = temp("turned.jpg");
         std::fs::write(&path, tagged).unwrap();
-        assert_eq!(decode(&path).unwrap().decoded.size(), (2, 4));
+        let opened = decode(&path).unwrap();
+        assert_eq!(opened.decoded.size(), (2, 4));
+        assert!(opened.turned);
     }
 
     #[test]
