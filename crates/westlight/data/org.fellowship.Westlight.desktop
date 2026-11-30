@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Westlight
+GenericName=Image Viewer
+Comment=View pictures and go through a folder of them
+Exec=westlight %F
+Icon=org.fellowship.Westlight
+Terminal=false
+Categories=Graphics;Viewer;
+Keywords=picture;photo;image;viewer;gallery;
+MimeType=image/jpeg;image/png;image/webp;image/gif;image/bmp;image/tiff;image/svg+xml;image/svg+xml-compressed;
+StartupWMClass=org.fellowship.Westlight

@@ -1,0 +1,291 @@
+//! Decoding a file into RGBA pixels, the right way up.
+//!
+//! Orientation metadata is applied here, before anything is shown or
+//! measured (spec, "Local editing requirements"). Sizes are checked before
+//! the big allocations, so an oversized or damaged file fails with a message
+//! instead of taking the machine's memory. Animated GIF and WebP keep their
+//! frames, up to a memory budget; past it, the first frame is shown and the
+//! note says why.
+
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::time::Duration;
+
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, Limits};
+
+use crate::format::Format;
+
+/// The most pixels one picture may have (about 268 megapixels, 1 GiB of RGBA).
+pub const MAX_PIXELS: u64 = 1 << 28;
+/// The most memory all of an animation's frames may take together.
+pub const MAX_ANIMATION_BYTES: u64 = 512 << 20;
+/// The longest side an SVG is drawn at.
+const SVG_LONGEST: f32 = 4096.0;
+
+/// An RGBA picture.
+#[derive(Clone)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture({}×{})", self.width, self.height)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub picture: Picture,
+    pub delay: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub enum Decoded {
+    Still(Picture),
+    /// Two or more frames.
+    Animated(Vec<Frame>),
+}
+
+impl Decoded {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Decoded::Still(p) => (p.width, p.height),
+            Decoded::Animated(frames) => (frames[0].picture.width, frames[0].picture.height),
+        }
+    }
+}
+
+/// What came out of a file: the picture, and anything the person should
+/// know about how it is shown.
+#[derive(Debug, Clone)]
+pub struct Opened {
+    pub decoded: Decoded,
+    pub note: Option<String>,
+    /// A drawing's own size, when it is drawn at another (SVG).
+    pub stated_size: Option<(u32, u32)>,
+}
+
+pub fn decode(path: &Path) -> Result<Opened, String> {
+    let format = Format::of(path).ok_or_else(|| "Westlight can't open this type of file.".to_string())?;
+    match format {
+        Format::Svg => svg(path),
+        Format::Gif | Format::Webp => match animation(path, format)? {
+            Some(opened) => Ok(opened),
+            None => still(path),
+        },
+        _ => still(path),
+    }
+}
+
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(1 << 16);
+    limits.max_image_height = Some(1 << 16);
+    limits.max_alloc = Some(MAX_PIXELS * 4 + (64 << 20));
+    limits
+}
+
+fn too_big(width: u32, height: u32) -> Option<String> {
+    (width as u64 * height as u64 > MAX_PIXELS).then(|| {
+        format!("This picture is {width} × {height} pixels, more than Westlight can open ({} megapixels at most).", MAX_PIXELS / 1_000_000)
+    })
+}
+
+fn readable(e: impl std::fmt::Display) -> String {
+    format!("This picture couldn't be opened. The file may be damaged, or not the type its name says.\n\n({e})")
+}
+
+fn still(path: &Path) -> Result<Opened, String> {
+    let mut reader = ImageReader::open(path).map_err(readable)?.with_guessed_format().map_err(readable)?;
+    reader.limits(limits());
+    let mut decoder = reader.into_decoder().map_err(readable)?;
+    let (width, height) = decoder.dimensions();
+    if let Some(why) = too_big(width, height) {
+        return Err(why);
+    }
+    let orientation = decoder.orientation().ok();
+    let mut image = DynamicImage::from_decoder(decoder).map_err(readable)?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(Opened { decoded: Decoded::Still(Picture { width, height, rgba: rgba.into_raw() }), note: None, stated_size: None })
+}
+
+/// The frames of an animated GIF or WebP; `None` when it has only one.
+fn animation(path: &Path, format: Format) -> Result<Option<Opened>, String> {
+    let file = BufReader::new(File::open(path).map_err(readable)?);
+    let (width, height, frames) = match format {
+        Format::Gif => {
+            let decoder = image::codecs::gif::GifDecoder::new(file).map_err(readable)?;
+            let (w, h) = decoder.dimensions();
+            (w, h, decoder.into_frames())
+        }
+        Format::Webp => {
+            let decoder = image::codecs::webp::WebPDecoder::new(file).map_err(readable)?;
+            if !decoder.has_animation() {
+                return Ok(None);
+            }
+            let (w, h) = decoder.dimensions();
+            (w, h, decoder.into_frames())
+        }
+        _ => return Ok(None),
+    };
+    if let Some(why) = too_big(width, height) {
+        return Err(why);
+    }
+    let frame_bytes = width as u64 * height as u64 * 4;
+    let mut out: Vec<Frame> = Vec::new();
+    let mut over_budget = false;
+    for frame in frames {
+        if (out.len() as u64 + 1) * frame_bytes > MAX_ANIMATION_BYTES {
+            over_budget = true;
+            break;
+        }
+        let frame = match frame {
+            Ok(frame) => frame,
+            // A damaged later frame: play what came before it.
+            Err(e) if !out.is_empty() => {
+                return Ok(Some(Opened { decoded: animated(out), note: Some(format!("Only the first frames could be read: {e}")), stated_size: None }));
+            }
+            Err(e) => return Err(readable(e)),
+        };
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = num.checked_div(den).unwrap_or(100);
+        // Browsers treat very short delays as 100 ms; so does Westlight.
+        let delay = Duration::from_millis(if ms < 20 { 100 } else { ms as u64 });
+        let buffer = frame.into_buffer();
+        let (w, h) = buffer.dimensions();
+        out.push(Frame { picture: Picture { width: w, height: h, rgba: buffer.into_raw() }, delay });
+    }
+    match out.len() {
+        0 => Err("This picture has no frames to show.".into()),
+        1 => Ok(Some(Opened { decoded: Decoded::Still(out.remove(0).picture), note: None, stated_size: None })),
+        _ if over_budget => Ok(Some(Opened {
+            decoded: Decoded::Still(out.remove(0).picture),
+            note: Some("This animation is too large to play; its first frame is shown.".into()),
+            stated_size: None,
+        })),
+        _ => Ok(Some(Opened { decoded: animated(out), note: None, stated_size: None })),
+    }
+}
+
+fn animated(frames: Vec<Frame>) -> Decoded {
+    if frames.len() == 1 { Decoded::Still(frames.into_iter().next().unwrap().picture) } else { Decoded::Animated(frames) }
+}
+
+fn svg(path: &Path) -> Result<Opened, String> {
+    use resvg::{tiny_skia, usvg};
+    let data = std::fs::read(path).map_err(readable)?;
+    let mut options = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), ..Default::default() };
+    options.fontdb_mut().load_system_fonts();
+    let tree = usvg::Tree::from_data(&data, &options).map_err(readable)?;
+    let size = tree.size();
+    // Drawn at its own size, or larger up to a limit for small drawings, so
+    // zooming in stays sharp for a while.
+    let longest = size.width().max(size.height()).max(1.0);
+    let scale = (SVG_LONGEST.min(longest.max(1024.0))) / longest;
+    let width = (size.width() * scale).round().max(1.0) as u32;
+    let height = (size.height() * scale).round().max(1.0) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or_else(|| "This drawing has no size to show.".to_string())?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for pixel in pixmap.pixels() {
+        let c = pixel.demultiply();
+        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    let stated = (size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32);
+    Ok(Opened { decoded: Decoded::Still(Picture { width, height, rgba }), note: None, stated_size: Some(stated) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageEncoder, Rgba, RgbaImage};
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("westlight-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn a_png_decodes_to_its_pixels() {
+        let path = temp("two.png");
+        let mut img = RgbaImage::new(2, 1);
+        img.put_pixel(1, 0, Rgba([255, 0, 0, 255]));
+        img.save(&path).unwrap();
+        let opened = decode(&path).unwrap();
+        let Decoded::Still(p) = opened.decoded else { panic!("still") };
+        assert_eq!((p.width, p.height), (2, 1));
+        assert_eq!(&p.rgba[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn jpeg_orientation_is_applied() {
+        // A 4×2 JPEG tagged "rotate 90° clockwise" (orientation 6) opens as 2×4.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .write_image(&[128u8; 4 * 2 * 3], 4, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        // EXIF APP1 segment with one IFD entry: orientation (0x0112) = 6.
+        let exif: [u8; 34] = [
+            0xFF, 0xE1, 0x00, 0x20, b'E', b'x', b'i', b'f', 0, 0, b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0,
+            0, 1, 0, 6, 0, 0, 0, 0,
+        ];
+        let mut tagged = jpeg[..2].to_vec();
+        tagged.extend_from_slice(&exif);
+        tagged.extend_from_slice(&jpeg[2..]);
+        let path = temp("turned.jpg");
+        std::fs::write(&path, tagged).unwrap();
+        assert_eq!(decode(&path).unwrap().decoded.size(), (2, 4));
+    }
+
+    #[test]
+    fn an_animated_gif_keeps_its_frames_and_delays() {
+        use image::codecs::gif::GifEncoder;
+        let path = temp("blink.gif");
+        let mut out = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut out);
+            for shade in [0u8, 255] {
+                let frame = image::Frame::from_parts(
+                    RgbaImage::from_pixel(3, 2, Rgba([shade, shade, shade, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(200, 1),
+                );
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        std::fs::write(&path, out).unwrap();
+        let Decoded::Animated(frames) = decode(&path).unwrap().decoded else { panic!("animated") };
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].delay, Duration::from_millis(200));
+        assert_eq!((frames[1].picture.width, frames[1].picture.height), (3, 2));
+    }
+
+    #[test]
+    fn an_svg_is_drawn() {
+        let path = temp("dot.svg");
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#).unwrap();
+        let opened = decode(&path).unwrap();
+        assert_eq!(opened.stated_size, Some((20, 10)));
+        let Decoded::Still(p) = opened.decoded else { panic!("still") };
+        assert_eq!(p.width, 2 * p.height);
+        assert_eq!(&p.rgba[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_damaged_file_gives_a_message_not_a_panic() {
+        let path = temp("broken.jpg");
+        std::fs::write(&path, b"not a jpeg").unwrap();
+        assert!(decode(&path).is_err());
+        assert!(decode(Path::new("/nonexistent/x.png")).is_err());
+    }
+}
