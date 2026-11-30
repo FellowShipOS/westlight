@@ -23,7 +23,7 @@ This revision records Chris's decisions of November 30, 2026. Those decisions **
 
 # Progress
 
-**Phase 1 (viewer foundation) started on 2026-11-30**, at Chris's request,
+**Phase 1 (viewer foundation) was built on 2026-11-30**, at Chris's request,
 before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
 
 | Done | Where |
@@ -37,23 +37,35 @@ before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
 | Set as Wallpaper with Fill, Fit or Centre (arrows and Enter work): a copy kept with the person's own wallpapers, the desktop's choice saved, the desktop told to reload. A photo with an orientation tag, or a type the desktop can't draw, goes in as an upright PNG | `crates/westlight/src/actions.rs` |
 | The look of Chris's mockup (2026-11-30): toolbar with Browse, previous and next, Fit as a gold pill, zoom percent, Edit, fullscreen and a ⋮ menu (Copy, Set as Wallpaper, Move to Trash, Open With, Slideshow, Properties); the Edit image panel (E); the picture in a margin with rounded corners; status bar with position, size, type and Save copy. Line icons drawn in the desktop's symbolic style. Browse opens the folder in the file manager | `crates/westlight/src/ui.rs` |
 | Desktop file and app icon, a sun setting behind a ridge (neither installed in the image) | `crates/westlight/data` |
-| Unit tests (core, ordering, zoom, arguments, keys) and a nested-session test with screenshots | `tests/westlight.sh` |
+| Open With: the apps for the picture's type, default first, without Westlight itself or repeated names; Strider's app list moved into a shared crate | `crates/open-with`, `crates/westlight/src/panels.rs` |
+| Slideshow (F5): fullscreen, Space pauses, + and − change the time (2 to 30 s), arrows go by hand, unreadable pictures are skipped with a notice, round again at the end, Esc stops | `crates/westlight/src/main.rs` |
+| Filmstrip (T): thumbnails of the pictures near the one shown, from the shared freedesktop cache (Strider's thumbnailer moved into a shared crate, now turning photos upright), following the picture shown; only the tiles near it are drawn | `crates/freedesktop-thumbnails`, `crates/westlight/src/panels.rs` |
+| Properties (⋮ or Alt+Enter): name, folder, type, pixel size, file size, modified, colour profile, and the photo's EXIF details (taken, camera, lens, exposure, location) | `crates/westlight-core/src/details.rs` |
+| Colour profiles: an embedded profile is converted to sRGB for the screen; sRGB pictures are left alone | `crates/westlight-core/src/decode.rs` |
+| The folder followed while open: looked at every two seconds; pictures added join in order, removed ones leave (the next takes the place of the one shown, with a notice), a changed one is read again | `crates/westlight/src/opening.rs` |
+| Open dialog (Ctrl+O, the ⋮ menu, and a button in an empty window), through zenity as Settings does | `crates/westlight/src/main.rs` |
+| The Strider handoff: before Strider opens a file it notes the files it shows, in its order and filter, in a private runtime file; Westlight started for one of them within 30 seconds goes through those pictures in that order | `crates/strider-view` |
+| Notices go away by themselves (12 seconds when they offer Undo) | `crates/westlight/src/main.rs` |
+| Unit tests (core, ordering, zoom, opening and following the folder, handoff note, colour conversion, keys) and a nested-session test of 16 steps with screenshots, including Strider double-clicking a picture that opens in Westlight | `tests/westlight.sh` |
 
-Everything in the Edit panel, Save copy and its menu, and the ⋮ menu's
-Open With, Slideshow and Properties are on screen but not built: they are
-drawn dimmer and say so when chosen. Four of the panel's entries came from
+Everything in the Edit panel, and Save copy and its menu, are on screen but
+not built (Phase 2 onwards): they say so when chosen. Four of the panel's entries came from
 the mockup rather than this spec (Light and color, Straighten, Annotate, Ask
 AI); Chris added them to the plan the same day, and they are specified
 below.
 
-Still to do in Phase 1: the Strider handoff (Strider passing its list and
-selection), new and removed files while open, open with, slideshow,
-filmstrip, properties, an Open dialog, the app icon,
-colour profiles, and timing on the Dell. Built standalone (without the
-`fellowship` feature), Copy and Set as Wallpaper are greyed out; copying
-there needs its own clipboard route. Phase 0's coverage check against
-Ristretto is still owed. Westlight is not in the image, and Ristretto stays
-the default.
+Left of Phase 1, all needing the VM or the Dell rather than code:
+
+- Phase 0's coverage check against Ristretto in the VM, and the viewer half
+  of the coverage table demonstrated there.
+- Timing on the Dell (a 12 megapixel photo in under a second, a folder of
+  10,000) and memory with a 48 megapixel photo.
+
+Known limits of what is built: a Strider list with a search filter loses
+pictures that are removed but doesn't gain new ones (Westlight can't know
+the filter); the Open dialog needs zenity; built standalone (without the
+`fellowship` feature), Copy and Set as Wallpaper are greyed out. Westlight
+and its icon are not in the image, and Ristretto stays the default.
 
 # Product goals
 
@@ -521,7 +533,7 @@ Estimates are for one developer working with an AI assistant at the pace of rece
 | Phase | Work | Estimate | Gate |
 | --- | --- | --- | --- |
 | 0. Planning and verification | Ristretto coverage check in the VM; Strider handoff design; shared crate plan; crate layout; Rewind interface draft aligned with the system AI and Rewind plan; library choices for decode, lossless JPEG, metadata, colour and resampling; working colour space; reference hardware recorded | 1–1.5 weeks | Chris approves the plan, coverage table, and library choices |
-| 1. Viewer foundation | Shared crates extracted from Strider; open, decode, orientation, zoom, fullscreen, filmstrip, Strider order and handoff, slideshow, trash, copy, open with, wallpaper, properties; TIFF and SVG viewing | 3–4 weeks (under way) | Viewer half of the coverage table demonstrated in the VM |
+| 1. Viewer foundation | Shared crates extracted from Strider; open, decode, orientation, zoom, fullscreen, filmstrip, Strider order and handoff, slideshow, trash, copy, open with, wallpaper, properties; TIFF and SVG viewing | 3–4 weeks (code done 2026-11-30; VM and Dell checks left) | Viewer half of the coverage table demonstrated in the VM |
 | 2. Local editor and saving | Crop, rotate, straighten, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4.5–7 weeks | Editing and saving acceptance rows pass; metadata table verified |
 | 3. Adjust and annotate | Light and color (six controls, histogram, compare, full-resolution apply); Annotate (seven marks, objects until Done, text) | 5–7 weeks | Light and color and Annotate rows pass |
 | 4. Local AI evaluation | Run candidate inpainting models on the photo set and the Dell; licence and packaging review; written report | 2–3 weeks (can overlap Phases 2–3) | Chris chooses the local model and whether a local generative backend is pursued |
