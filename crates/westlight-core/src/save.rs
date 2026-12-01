@@ -164,6 +164,23 @@ fn name_of(p: &Path) -> String {
 /// file is never touched. A failure removes the hidden file and leaves
 /// whatever was at `dest` as it was.
 pub fn write_whole(dest: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+    write_with(dest, bytes, replace, None)
+}
+
+/// Write `bytes` over `dest` whole, the new file taking the permission
+/// bits `mode` (the file it replaces keeps its own, spec "Replace
+/// original").
+pub fn write_replacing(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_with(dest, bytes, true, Some(mode))
+}
+
+/// Write a new file `dest` whole with the permission bits `mode`; never
+/// over a file already there.
+pub fn write_new_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_with(dest, bytes, false, Some(mode))
+}
+
+fn write_with(dest: &Path, bytes: &[u8], replace: bool, mode: Option<u32>) -> Result<(), String> {
     let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = name_of(dest);
     if !replace && dest.symlink_metadata().is_ok() {
@@ -173,6 +190,10 @@ pub fn write_whole(dest: &Path, bytes: &[u8], replace: bool) -> Result<(), Strin
     let written = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+        }
         f.sync_all()?;
         Ok(())
     })();

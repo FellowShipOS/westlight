@@ -16,6 +16,12 @@ moxcms = "0.8"
 # build). The crate wants libturbojpeg 3.0 or newer; Debian trixie has
 # 2.1.5, so the system library can't be used there yet.
 turbojpeg = "1.5"
+# The originals store (spec, "Recovery providers"): its records, their
+# hashes, and the room left on the disk.
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+libc = "0.2"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }

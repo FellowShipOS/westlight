@@ -12,6 +12,7 @@ pub mod save;
 pub mod straighten;
 pub mod format;
 pub mod order;
+pub mod recovery;
 
 pub use decode::{Decoded, Frame, Opened, Picture, decode};
 pub use format::Format;
