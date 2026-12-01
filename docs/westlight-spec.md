@@ -80,10 +80,10 @@ and its icon are not in the image, and Ristretto stays the default.
 | Edits work on the picture's own colours (no conversion), keeping its colour profile; only the screen copy is converted | `crates/westlight-core/src/decode.rs` |
 | Photo details on save, by our own code over kamadak-exif: orientation set to 1, sizes written, the thumbnail and maker notes dropped, details and location kept or removed separately | `crates/westlight-core/src/metadata.rs` |
 | Save copy (Ctrl+S, the status bar, or "Save a copy…" on the Leave card): name (default "name (edited).ext"), folder, JPEG (quality), PNG or WebP (lossless), Keep the photo details, Keep the location (shown with the place), a background for see-through parts when saving JPEG, a second press to replace an existing file; written whole (a hidden file synced, then moved into place), never over the original | `crates/westlight-core/src/save.rs`, `crates/westlight/src/panels.rs` |
+| Lossless JPEG rotate and flip through libturbojpeg (built from the source bundled with the turbojpeg crate: the crate needs libturbojpeg 3.0, Debian trixie has 2.1.5): the orientation tag and the edits folded into one of the eight turns; exact, or trimmed by the partial blocks with the card saying how many columns or rows, or encoded again by choice; EXIF patched in place (orientation 1, sizes, the stale thumbnail let go) so maker notes, XMP and the colour profile stay; removing details or location swaps the EXIF and drops XMP and IPTC. The status bar says "lossless" again | `crates/westlight-core/src/lossless.rs` |
 | After a save the changes count as saved ("1 change · saved"), the title loses its star and leaving doesn't ask | `crates/westlight/src/main.rs` |
 
-Next in Phase 2: the lossless JPEG path (libturbojpeg) with the trim
-notice; Crop and Straighten on the canvas; Replace original with the
+Next in Phase 2: Crop and Straighten on the canvas; Replace original with the
 standalone store; a full-disk write test; XMP and IPTC (not carried yet).
 
 # Product goals
