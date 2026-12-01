@@ -498,8 +498,8 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
     }
     match &form.carried {
         _ if form.replace => {
-            if form.carried.as_ref().is_some_and(|c| c.maker_notes) && !form.lossless_now() {
-                body = body.push(text("The camera's own notes (maker notes) aren't kept when the picture is encoded again.").size(13).color(l.muted));
+            if form.carried.as_ref().is_some_and(|c| c.maker_notes || c.unrecognised) && !form.lossless_now() {
+                body = body.push(text("Some camera- and app-specific fields (maker notes, edit history) aren't kept when the picture is encoded again.").size(13).color(l.muted));
             }
         }
         None => body = body.push(text("Reading the photo details\u{2026}").size(13).color(l.muted)),
@@ -507,18 +507,23 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
             if c.details > 0 {
                 body = body.push(toggler(form.keep.details).label("Keep the photo details (camera, date, exposure)").text_size(14).on_toggle(Message::SaveKeepDetails));
             }
-            if let Some(at) = c.location {
-                body = body.push(
-                    toggler(form.keep.location)
-                        .label(format!("Keep the location ({})", westlight_core::details::location_text(at)))
-                        .text_size(14)
-                        .on_toggle(Message::SaveKeepLocation),
-                );
+            if c.located {
+                let at = c.location.map(westlight_core::details::location_text);
+                let words = match (at, &c.place) {
+                    (Some(at), Some(place)) => format!("Keep the location ({place}, {at})"),
+                    (Some(at), None) => format!("Keep the location ({at})"),
+                    (None, Some(place)) => format!("Keep the location ({place})"),
+                    (None, None) => "Keep the location".to_string(),
+                };
+                body = body.push(toggler(form.keep.location).label(words).text_size(14).on_toggle(Message::SaveKeepLocation));
             }
-            if c.maker_notes && form.keep.details && !form.lossless_now() {
-                body = body.push(text("The camera's own notes (maker notes) aren't kept.").size(13).color(l.muted));
+            if (c.maker_notes || c.unrecognised) && form.keep.details && !form.lossless_now() {
+                body = body.push(text("Some camera- and app-specific fields (maker notes, edit history) aren't kept.").size(13).color(l.muted));
             }
-            if c.details == 0 && c.location.is_none() {
+            if c.iptc && !c.xmp && form.output != Output::Jpeg && form.keep.details {
+                body = body.push(text("This picture's IPTC details (caption, keywords, credit) can only be kept in a JPEG.").size(13).color(l.muted));
+            }
+            if c.details == 0 && !c.located {
                 body = body.push(text("This picture has no photo details to keep.").size(13).color(l.muted));
             }
         }

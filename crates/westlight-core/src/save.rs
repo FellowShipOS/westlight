@@ -71,6 +71,10 @@ pub struct Request<'a> {
     pub icc: Option<Vec<u8>>,
     /// What transparent parts become in a format without transparency.
     pub background: [u8; 3],
+    /// The XMP packet to carry (from `metadata::extra`); every output holds it.
+    pub xmp: Option<Vec<u8>>,
+    /// The IPTC block (an APP13 payload); only JPEG holds it.
+    pub iptc: Option<Vec<u8>>,
 }
 
 pub fn has_transparency(p: &Picture) -> bool {
@@ -135,7 +139,8 @@ pub fn encode(req: &Request) -> Result<Vec<u8>, String> {
             enc.write_image(&p.rgba, p.width, p.height, image::ExtendedColorType::Rgba8).map_err(failed)?;
         }
     }
-    Ok(out)
+    let alpha = req.output.keeps_transparency() && has_transparency(p);
+    Ok(crate::packets::insert(out, req.output, req.xmp.as_deref(), req.iptc.as_deref(), (p.width, p.height), alpha))
 }
 
 /// "IMG_1 (edited).jpg": a name for the copy beside the original, numbered
@@ -244,7 +249,7 @@ mod tests {
     }
 
     fn request(p: &Picture, output: Output) -> Request<'_> {
-        Request { picture: p, output, quality: 92, exif: None, icc: None, background: [255, 255, 255] }
+        Request { picture: p, output, quality: 92, exif: None, icc: None, background: [255, 255, 255], xmp: None, iptc: None }
     }
 
     #[test]

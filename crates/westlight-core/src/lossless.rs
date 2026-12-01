@@ -139,45 +139,22 @@ pub fn save(jpeg: &[u8], op: TransformOp, trim: bool, keep: Keep) -> Result<Vec<
     let out = turbojpeg::transform(&with(op, !trim, trim), jpeg).map_err(|e| format!("The picture couldn't be turned without loss: {e}"))?;
     let (w, h) = size_of(&out).ok_or("The turned picture couldn't be read back.")?;
     let mut bytes = out.to_vec();
-    if keep.details && keep.location {
+    let everything = keep.details && keep.location;
+    // XMP and IPTC sorted as on any save, but with everything kept the
+    // unrecognised fields stay too; the XMP's own orientation and sizes go
+    // either way, so nothing turns the picture twice.
+    let (xmp, iptc) = crate::metadata::extra(jpeg, keep, true);
+    let bytes = if everything {
         patch_exif(&mut bytes, (w, h));
-        Ok(bytes)
+        crate::packets::strip_jpeg(&bytes, false)
     } else {
         let exif = crate::metadata::read_bytes(jpeg);
-        Ok(replace_metadata(&bytes, crate::metadata::rewrite(exif.as_ref(), keep, (w, h))))
-    }
+        replace_exif(&bytes, crate::metadata::rewrite(exif.as_ref(), keep, (w, h)))
+    };
+    Ok(crate::packets::insert_jpeg(&bytes, xmp.as_deref(), iptc.as_deref()))
 }
 
-/// The JPEG's segments before the image data: (marker, start, end) of each.
-fn segments(jpeg: &[u8]) -> Vec<(u8, usize, usize)> {
-    let mut found = Vec::new();
-    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
-        return found;
-    }
-    let mut at = 2;
-    while at + 4 <= jpeg.len() && jpeg[at] == 0xFF {
-        let marker = jpeg[at + 1];
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        let len = u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]) as usize;
-        let end = at + 2 + len;
-        if end > jpeg.len() {
-            break;
-        }
-        found.push((marker, at, end));
-        at = end;
-    }
-    found
-}
-
-fn is_exif(jpeg: &[u8], (marker, start, end): (u8, usize, usize)) -> bool {
-    marker == 0xE1 && jpeg[start + 4..end].starts_with(b"Exif\0\0")
-}
-
-fn is_xmp(jpeg: &[u8], (marker, start, end): (u8, usize, usize)) -> bool {
-    marker == 0xE1 && jpeg[start + 4..end].starts_with(b"http://ns.adobe.com/xap/1.0/")
-}
+use crate::packets::{is_jpeg_exif as is_exif, jpeg_segments as segments};
 
 /// Orientation 1, the sizes written, the thumbnail let go: in place, so
 /// every other byte (maker notes included) stays as the camera wrote it.
@@ -238,12 +215,12 @@ fn patch_exif(jpeg: &mut [u8], (w, h): (u32, u32)) {
     }
 }
 
-/// The EXIF swapped for a rewritten one (or none), and XMP and IPTC, which
-/// can hold the same details and places, dropped.
-fn replace_metadata(jpeg: &[u8], exif: Option<Vec<u8>>) -> Vec<u8> {
-    let segs = segments(jpeg);
-    let mut out = Vec::with_capacity(jpeg.len());
-    out.extend_from_slice(&jpeg[..2]);
+/// The EXIF swapped for a rewritten one, or none (XMP and IPTC are
+/// handled apart).
+fn replace_exif(jpeg: &[u8], exif: Option<Vec<u8>>) -> Vec<u8> {
+    let bare = crate::packets::strip_jpeg(jpeg, true);
+    let mut out = Vec::with_capacity(bare.len() + exif.as_ref().map_or(0, Vec::len) + 10);
+    out.extend_from_slice(&bare[..2]);
     if let Some(tiff) = exif {
         let len = tiff.len() + 8;
         if len <= u16::MAX as usize {
@@ -253,15 +230,7 @@ fn replace_metadata(jpeg: &[u8], exif: Option<Vec<u8>>) -> Vec<u8> {
             out.extend_from_slice(&tiff);
         }
     }
-    let mut copied_to = 2;
-    for s in &segs {
-        let drop = is_exif(jpeg, *s) || is_xmp(jpeg, *s) || s.0 == 0xED;
-        if !drop {
-            out.extend_from_slice(&jpeg[s.1..s.2]);
-        }
-        copied_to = s.2;
-    }
-    out.extend_from_slice(&jpeg[copied_to..]);
+    out.extend_from_slice(&bare[2..]);
     out
 }
 
@@ -328,6 +297,33 @@ mod tests {
     fn worst(a: &Picture, b: &Picture) -> u8 {
         assert_eq!((a.width, a.height), (b.width, b.height));
         a.rgba.iter().zip(&b.rgba).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_lossless_turn_carries_xmp_and_iptc_without_their_stale_parts() {
+        let p = quarters(64, 32);
+        let jpeg = crate::packets::insert_jpeg(&jpeg_of(&p, 6), Some(crate::xmp::tests::PACKET.as_bytes()), Some(&crate::iptc::tests::payload()));
+        let op = plan(6, &[Op::RotateRight]).unwrap();
+        let before = crate::metadata::look(&jpeg);
+        assert!(before.xmp && before.iptc && before.unrecognised && before.located, "{before:?}");
+        assert_eq!(before.place.as_deref(), Some("Oxford, United Kingdom"));
+
+        let all = crate::packets::read(&save(&jpeg, op, false, Keep::default()).unwrap());
+        let xmp = String::from_utf8(all.xmp.unwrap()).unwrap();
+        assert!(xmp.contains("xmpMM:DocumentID=") && xmp.contains("drone-dji:GpsLatitude=") && xmp.contains("photoshop:City="), "everything kept:\n{xmp}");
+        assert!(!xmp.contains("tiff:Orientation=") && !xmp.contains("GCamera:MotionPhoto="), "but never the old orientation:\n{xmp}");
+        let iptc = all.iptc.unwrap();
+        assert!(iptc.windows(6).any(|w| w == b"Oxford") && !iptc.windows(4).any(|w| w == [1, 2, 3, 0]), "IPTC kept, its thumbnail not");
+
+        let private = save(&jpeg, op, false, Keep { details: true, location: false }).unwrap();
+        let some = crate::packets::read(&private);
+        let xmp = String::from_utf8(some.xmp.unwrap()).unwrap();
+        assert!(xmp.contains("tiff:Model=") && !xmp.contains("photoshop:City=") && !xmp.contains("drone-dji:GpsLatitude=") && !xmp.contains("xmpMM:DocumentID="), "{xmp}");
+        assert!(!some.iptc.unwrap().windows(6).any(|w| w == b"Oxford"));
+        assert_eq!(orientation_of(&private), 1);
+        let c = crate::metadata::look(&private);
+        assert!(!c.located && c.place.is_none(), "{c:?}");
+        image::load_from_memory(&private).unwrap();
     }
 
     #[test]

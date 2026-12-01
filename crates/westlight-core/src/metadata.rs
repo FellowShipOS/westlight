@@ -11,9 +11,9 @@
 //! - **Maker notes** are dropped on re-encode, as the save dialog says; they
 //!   describe the camera's own encoding of the original.
 //!
-//! XMP and IPTC are not carried yet; the save dialog says so when a picture
-//! has them. Colour profiles are separate: `decode::source` keeps the
-//! profile's bytes, and saving embeds them again.
+//! XMP and IPTC are sorted the same way (`xmp`, `iptc`) and carried in
+//! the types that hold them (`packets`). Colour profiles are separate:
+//! `decode::source` keeps the profile's bytes, and saving embeds them again.
 
 use std::path::Path;
 
@@ -36,10 +36,24 @@ impl Default for Keep {
 /// What a picture carries, for the save dialog to list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Carried {
+    /// Photo details in the EXIF, XMP and IPTC together.
     pub details: usize,
+    /// GPS coordinates, from the EXIF or else the XMP.
     pub location: Option<(f64, f64)>,
+    /// A named place (city, state, country) from the XMP or IPTC.
+    pub place: Option<String>,
+    /// Any location at all: coordinates, a named place, or other location
+    /// fields.
+    pub located: bool,
     pub maker_notes: bool,
+    /// XMP fields Westlight doesn't recognise (edit history, raw settings,
+    /// other makers' fields): kept only on a lossless save.
+    pub unrecognised: bool,
+    pub xmp: bool,
+    pub iptc: bool,
 }
+
+
 
 fn is_location(f: &Field) -> bool {
     matches!(f.tag, Tag(Context::Gps, _))
@@ -86,10 +100,44 @@ pub fn read_bytes(bytes: &[u8]) -> Option<Exif> {
     exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).ok()
 }
 
-pub fn carried(exif: &Exif) -> Carried {
-    let details = exif.fields().filter(|f| !is_location(f) && !is_derived(f) && !is_maker_note(f)).count();
-    let maker_notes = exif.fields().any(is_maker_note);
-    Carried { details, location: crate::details::location_of(exif), maker_notes }
+/// What the file `bytes` carries: its EXIF, XMP and IPTC.
+pub fn look(bytes: &[u8]) -> Carried {
+    let mut c = Carried::default();
+    if let Some(exif) = read_bytes(bytes) {
+        c.details = exif.fields().filter(|f| !is_location(f) && !is_derived(f) && !is_maker_note(f)).count();
+        c.maker_notes = exif.fields().any(is_maker_note);
+        c.location = crate::details::location_of(&exif);
+    }
+    let extra = crate::packets::read(bytes);
+    if let Some(x) = &extra.xmp {
+        let s = crate::xmp::survey(x);
+        c.xmp = true;
+        c.details += s.details;
+        c.unrecognised = s.unrecognised;
+        c.location = c.location.or(s.at);
+        c.place = s.place;
+        c.located |= s.location;
+    }
+    if let Some(i) = &extra.iptc {
+        let (details, location, place) = crate::iptc::survey(i);
+        c.iptc = true;
+        c.details += details;
+        c.place = c.place.take().or(place);
+        c.located |= location;
+    }
+    c.located |= c.location.is_some();
+    c
+}
+
+/// The XMP packet and IPTC block of the file `bytes` to save with it, as
+/// `keep` says. `everything` is a lossless save keeping all: only then do
+/// unrecognised fields go too.
+pub fn extra(bytes: &[u8], keep: Keep, everything: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let found = crate::packets::read(bytes);
+    (
+        found.xmp.and_then(|x| crate::xmp::rewrite(&x, keep, everything)),
+        found.iptc.and_then(|i| crate::iptc::rewrite(&i, keep, everything)),
+    )
 }
 
 /// The EXIF to write with the saved picture, as TIFF bytes (what the image
@@ -122,7 +170,7 @@ pub fn rewrite(exif: Option<&Exif>, keep: Keep, size: (u32, u32)) -> Option<Vec<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use image::ImageEncoder;
 
@@ -160,6 +208,16 @@ mod tests {
         jpeg
     }
 
+    /// A little EXIF (a camera's name), as TIFF bytes.
+    pub(crate) fn small_tiff() -> Vec<u8> {
+        let mut w = exif::experimental::Writer::new();
+        let model = Field { tag: Tag::Model, ifd_num: In::PRIMARY, value: Value::Ascii(vec![b"Canon EOS R6".to_vec()]) };
+        w.push_field(&model);
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        w.write(&mut tiff, false).unwrap();
+        tiff.into_inner()
+    }
+
     fn reread(tiff: Vec<u8>) -> Exif {
         exif::Reader::new().read_raw(tiff).unwrap()
     }
@@ -167,9 +225,9 @@ mod tests {
     #[test]
     fn details_and_location_are_kept_and_removed_separately() {
         let src = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(tagged_jpeg())).unwrap();
-        let c = carried(&src);
+        let c = look(&tagged_jpeg());
         assert!(c.details >= 3 && c.maker_notes);
-        assert!(c.location.is_some());
+        assert!(c.location.is_some() && !c.xmp && !c.iptc);
 
         let both = reread(rewrite(Some(&src), Keep::default(), (2, 4)).unwrap());
         assert_eq!(both.get_field(Tag::Orientation, In::PRIMARY).unwrap().value.get_uint(0), Some(1));

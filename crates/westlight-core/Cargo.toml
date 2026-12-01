@@ -22,6 +22,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 libc = "0.2"
+# XMP and IPTC carried on save (spec, "Metadata"): reading the XMP packet
+# to sort its fields, PNG's chunk checksums, and PNG's compressed text.
+quick-xml = "0.41"
+crc32fast = "1"
+flate2 = "1"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }

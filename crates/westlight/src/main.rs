@@ -1373,7 +1373,7 @@ impl App {
                 let read = Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let carried = westlight_core::metadata::read(&path).map(|e| westlight_core::metadata::carried(&e));
+                            let carried = std::fs::read(&path).ok().map(|b| westlight_core::metadata::look(&b));
                             let transparent = match pixels {
                                 Some(p) => westlight_core::save::has_transparency(&p),
                                 None => westlight_core::decode::source(&path).map(|(p, _)| westlight_core::save::has_transparency(&p)).unwrap_or(false),
@@ -2783,7 +2783,9 @@ fn save_copy(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<Pat
     if dest == path {
         return Err("That is the original's name: choose another, so the original stays as it is.".into());
     }
-    let exif = metadata::read(path);
+    let original = std::fs::read(path).map_err(|e| format!("The original couldn't be read: {e}"))?;
+    let exif = metadata::read_bytes(&original);
+    let (xmp, iptc) = metadata::extra(&original, form.keep, false);
     let req = save::Request {
         picture: &picture,
         output: form.output,
@@ -2791,6 +2793,8 @@ fn save_copy(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<Pat
         exif: metadata::rewrite(exif.as_ref(), form.keep, (picture.width, picture.height)),
         icc,
         background: form.background,
+        xmp,
+        iptc,
     };
     let bytes = save::encode(&req)?;
     save::write_whole(&dest, &bytes, form.confirm_replace)?;
@@ -2816,7 +2820,9 @@ fn replacement(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<V
             (Arc::new(p), icc)
         }
     };
-    let exif = metadata::read(path);
+    let original = std::fs::read(path).map_err(|e| format!("The original couldn't be read: {e}"))?;
+    let exif = metadata::read_bytes(&original);
+    let (xmp, iptc) = metadata::extra(&original, keep, false);
     let req = save::Request {
         picture: &picture,
         output: form.output,
@@ -2824,6 +2830,8 @@ fn replacement(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<V
         exif: metadata::rewrite(exif.as_ref(), keep, (picture.width, picture.height)),
         icc,
         background: form.background,
+        xmp,
+        iptc,
     };
     save::encode(&req)
 }

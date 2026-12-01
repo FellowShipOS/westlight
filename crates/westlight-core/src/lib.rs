@@ -13,6 +13,9 @@ pub mod straighten;
 pub mod format;
 pub mod order;
 pub mod recovery;
+pub mod xmp;
+pub mod iptc;
+pub mod packets;
 #[cfg(test)]
 mod smalldisk;
 
