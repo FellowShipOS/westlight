@@ -19,7 +19,7 @@ This revision records Chris's decisions of November 30, 2026. Those decisions **
 | AI output size | Every adapter's contract declares its sizing. Westlight defines crop, scaling, alignment, and compositing, and flags results that lost source detail |
 | Metadata | Explicit per save path. EXIF and GPS are handled separately from orientation and colour profiles. Removing everything to simplify release one is not acceptable |
 | Default viewer | Westlight replaces Ristretto only after a demonstrated feature coverage check (see "Replacing the current viewer") |
-| Phase 2 choices (2026-11-30) | Photo details are written by Westlight's own Rust code (the original EXIF carried, orientation and size corrected, the stale thumbnail dropped, details or location removed on request), not exiv2, whose GPL licence would bind the binary. Save copy keeps the location by default, with a visible toggle. The standalone store keeps originals 30 days within 2 GB, both settings |
+| Phase 2 choices (2026-11-30) | Photo details are written by Westlight's own Rust code (the original EXIF carried, orientation and size corrected, the stale thumbnail dropped, details or location removed on request), not exiv2, whose GPL licence would bind the binary. Save copy keeps the location by default, with a visible toggle. The standalone store keeps originals 30 days within 2 GB, both settings. Lossless JPEG rotate and flip use libturbojpeg, the engine jpegtran uses (Chris, after the trade-offs: proven on odd camera files, fast, one small Debian library) |
 | Panel additions | From Chris's mockup, **Light and color**, **Straighten**, **Annotate** and **Ask AI** join the plan (Chris, 2026-11-30). Annotate means marks and text on a picture, not a painting program; Ask AI goes through the system AI service |
 
 # Progress
@@ -74,15 +74,17 @@ and its icon are not in the image, and Ristretto stays the default.
 | --- | --- |
 | The edit model: operations on the upright full-size pixels (quarter turns, flips, crop, resize), Undo and Redo, the size after the edits, and whether only lossless edits are pending | `crates/westlight-core/src/edit.rs` |
 | Rotate left and right (Shift+R, R), Flip left to right (H) and upside down (V), Resize (S: width and height, the shape kept by default, 25 to 200%, a word when enlarging) from the Edit panel; edits worked out off the window's thread and queued in order | `crates/westlight/src/main.rs`, `panels.rs` |
-| Undo and Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, and the panel's buttons); the change count and "lossless" in the status bar; a star in the title while there are changes | `crates/westlight/src/main.rs` |
+| Undo and Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, and the panel's buttons); the change count in the status bar ("lossless" waits for the libturbojpeg path, since saving encodes JPEGs again until then); a star in the title while there are changes | `crates/westlight/src/main.rs` |
 | Leaving a picture with changes (next, previous, the filmstrip, Trash, Open, recent, Open With, slideshow, quitting, closing the window) asks first: Keep editing (Esc) or Discard changes (D). A file changed on disk under the edits keeps the edits and says so | `crates/westlight/src/main.rs` |
 | SVG, TIFF and animated pictures can't be edited, and say why | `crates/westlight/src/main.rs` |
+| Edits work on the picture's own colours (no conversion), keeping its colour profile; only the screen copy is converted | `crates/westlight-core/src/decode.rs` |
+| Photo details on save, by our own code over kamadak-exif: orientation set to 1, sizes written, the thumbnail and maker notes dropped, details and location kept or removed separately | `crates/westlight-core/src/metadata.rs` |
+| Save copy (Ctrl+S, the status bar, or "Save a copy…" on the Leave card): name (default "name (edited).ext"), folder, JPEG (quality), PNG or WebP (lossless), Keep the photo details, Keep the location (shown with the place), a background for see-through parts when saving JPEG, a second press to replace an existing file; written whole (a hidden file synced, then moved into place), never over the original | `crates/westlight-core/src/save.rs`, `crates/westlight/src/panels.rs` |
+| After a save the changes count as saved ("1 change · saved"), the title loses its star and leaving doesn't ask | `crates/westlight/src/main.rs` |
 
-Next in Phase 2: Crop and Straighten on the canvas; Save copy (format,
-quality, metadata per the save path table) with the photo-details writer;
-the lossless JPEG path once Chris has chosen its engine; Replace original
-with the standalone store; write-failure tests. Until Save copy lands, edits
-can only be undone or discarded, and the Leave card says so.
+Next in Phase 2: the lossless JPEG path (libturbojpeg) with the trim
+notice; Crop and Straighten on the canvas; Replace original with the
+standalone store; a full-disk write test; XMP and IPTC (not carried yet).
 
 # Product goals
 
@@ -604,7 +606,7 @@ Dependencies outside Westlight:
 
 Chris should settle these before the relevant phase:
 
-- The engine for lossless JPEG rotate and flip (Phase 2): libturbojpeg is proposed (the engine jpegtran uses, a small Debian library); the jpegtran program, or a transform of our own, are the alternatives. Chris asked for the trade-offs before choosing.
+- Lossy WebP output: the image crate writes lossless WebP only; lossy WebP needs libwebp (BSD, in Debian). Bring to Chris before adding (Phase 2).
 - Local model choice and whether to pursue a local generative backend (end of Phase 4).
 - Initial cloud provider and acceptable per-edit cost; whether cloud waits for the system AI service (Phase 6).
 - Whether the six Light and color controls are the right set, and whether automatic light comes sooner (Phase 3).
