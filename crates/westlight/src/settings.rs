@@ -64,11 +64,19 @@ pub struct Settings {
     pub background: Background,
     /// Seconds each picture shows in a slideshow.
     pub slideshow: u64,
+    /// How long Replace original keeps originals, in days, and how much in
+    /// all, in GB (Chris, 2026-11-30: 30 days, 2 GB).
+    pub originals_days: u64,
+    pub originals_gb: u64,
 }
+
+/// The choices Preferences offers for keeping originals.
+pub const ORIGINALS_DAYS: [u64; 6] = [7, 14, 30, 60, 90, 365];
+pub const ORIGINALS_GB: [u64; 5] = [1, 2, 5, 10, 20];
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { wrap: true, hide_pointer: true, clock: false, reverse_wheel: false, background: Background::Theme, slideshow: 5 }
+        Settings { wrap: true, hide_pointer: true, clock: false, reverse_wheel: false, background: Background::Theme, slideshow: 5, originals_days: 30, originals_gb: 2 }
     }
 }
 
@@ -101,6 +109,8 @@ impl Settings {
                 "reverse_wheel" => s.reverse_wheel = yes,
                 "background" => s.background = Background::parse(v),
                 "slideshow" => s.slideshow = v.parse().ok().filter(|n| (1..=600).contains(n)).unwrap_or(5),
+                "originals_days" => s.originals_days = v.parse().ok().filter(|n| (1..=3650).contains(n)).unwrap_or(30),
+                "originals_gb" => s.originals_gb = v.parse().ok().filter(|n| (1..=1000).contains(n)).unwrap_or(2),
                 _ => {}
             }
         }
@@ -109,14 +119,22 @@ impl Settings {
 
     pub fn to_text(self) -> String {
         format!(
-            "# Westlight's preferences, set in its Preferences.\nwrap = {}\nhide_pointer = {}\nclock = {}\nreverse_wheel = {}\nbackground = {}\nslideshow = {}\n",
+            "# Westlight's preferences, set in its Preferences.\nwrap = {}\nhide_pointer = {}\nclock = {}\nreverse_wheel = {}\nbackground = {}\nslideshow = {}\noriginals_days = {}\noriginals_gb = {}\n",
             self.wrap,
             self.hide_pointer,
             self.clock,
             self.reverse_wheel,
             self.background.value(),
-            self.slideshow
+            self.slideshow,
+            self.originals_days,
+            self.originals_gb
         )
+    }
+
+    /// The store Replace original keeps originals in.
+    pub fn store(&self) -> Option<westlight_core::recovery::Store> {
+        let limits = westlight_core::recovery::Limits { days: self.originals_days, bytes: self.originals_gb * 1024 * 1024 * 1024 };
+        westlight_core::recovery::default_dir().map(|dir| westlight_core::recovery::Store::new(dir, limits))
     }
 
     pub fn load() -> Settings {
@@ -176,7 +194,7 @@ mod tests {
 
     #[test]
     fn settings_read_back_and_nonsense_is_the_default() {
-        let s = Settings { wrap: false, hide_pointer: false, clock: true, reverse_wheel: true, background: Background::Grey, slideshow: 8 };
+        let s = Settings { wrap: false, hide_pointer: false, clock: true, reverse_wheel: true, background: Background::Grey, slideshow: 8, originals_days: 90, originals_gb: 5 };
         assert_eq!(Settings::parse(&s.to_text()), s);
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::parse("slideshow = 0\nbackground = purple\nwrap = maybe"), Settings { wrap: false, ..Settings::default() });

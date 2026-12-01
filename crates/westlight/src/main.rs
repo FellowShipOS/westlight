@@ -30,6 +30,7 @@ use freedesktop_trash::Trashed;
 use westlight_core::Picture;
 use westlight_core::details::Details;
 use westlight_core::edit::{History, Op};
+use westlight_core::recovery::{Recovery, Stamp};
 use westlight_core::{Decoded, Entry};
 
 use opening::{Opening, Source};
@@ -160,6 +161,12 @@ struct App {
     save: Option<SaveForm>,
     /// Crop or Straighten, open on the canvas.
     tool: Option<Tool>,
+    /// The originals kept of the picture shown, for Properties.
+    originals: Vec<westlight_core::recovery::Record>,
+    /// What the store of originals holds, for Preferences.
+    usage: Option<westlight_core::recovery::Usage>,
+    /// Remove overdue originals was pressed once: the next press removes.
+    confirm_overdue: bool,
     shift: bool,
 }
 
@@ -208,6 +215,9 @@ struct Editing {
     icc: Option<Arc<Vec<u8>>>,
     history: History,
     result: Arc<Picture>,
+    /// The file as it was when editing began, for Replace original's check
+    /// that it is still the same.
+    opened: Option<Arc<Stamp>>,
     /// The edits in the last saved copy: while they are the edits made,
     /// nothing is unsaved (a count would be fooled by Undo and a new edit,
     /// or by a straighten replaced).
@@ -223,13 +233,14 @@ pub(crate) struct Worked {
     history: History,
     result: Arc<Picture>,
     screen: image::Handle,
+    opened: Option<Arc<Stamp>>,
 }
 
 impl Worked {
-    fn new(source: Arc<Picture>, icc: Option<Arc<Vec<u8>>>, history: History, result: Arc<Picture>) -> Self {
+    fn new(source: Arc<Picture>, icc: Option<Arc<Vec<u8>>>, history: History, result: Arc<Picture>, opened: Option<Arc<Stamp>>) -> Self {
         let shown = westlight_core::decode::to_screen(&result, icc.as_deref().map(|v| v.as_slice()));
         let screen = image::Handle::from_rgba(shown.width, shown.height, shown.rgba);
-        Worked { source, icc, history, result, screen }
+        Worked { source, icc, history, result, screen, opened }
     }
 }
 
@@ -254,6 +265,14 @@ pub(crate) struct SaveForm {
     /// Encode again instead of turning the blocks (the choice when a turn
     /// would trim the edges, or by preference).
     pub(crate) encode_again: bool,
+    /// Replace original rather than save a copy: the same name, folder and
+    /// type, every detail kept (spec, "What each save path does").
+    pub(crate) replace: bool,
+    /// For Replace original: `None` while checking, then why it can't be
+    /// done, or nothing in the way.
+    pub(crate) replace_check: Option<Result<(), String>>,
+    /// How long originals are kept, for the card's words.
+    pub(crate) days: u64,
 }
 
 impl SaveForm {
@@ -293,17 +312,19 @@ const SLIDE_SECONDS: [u64; 7] = [2, 3, 5, 8, 10, 20, 30];
 struct Notice {
     words: String,
     bad: bool,
+    /// Offer Restore for this kept original (after Replace original).
+    restore: Option<String>,
     /// Offer Undo (after moving to the Trash).
     undo: bool,
 }
 
 impl Notice {
     fn good(words: String) -> Self {
-        Notice { words, bad: false, undo: false }
+        Notice { words, bad: false, undo: false, restore: None }
     }
 
     fn bad(words: String) -> Self {
-        Notice { words, bad: true, undo: false }
+        Notice { words, bad: true, undo: false, restore: None }
     }
 }
 
@@ -390,6 +411,16 @@ enum Message {
     SaveBackground([u8; 3]),
     SaveApply,
     SaveFromLeave,
+    ReplaceOpen,
+    ReplaceFromLeave,
+    ReplaceChecked(PathBuf, Result<(), String>),
+    Replaced(PathBuf, Result<westlight_core::recovery::Record, String>),
+    Restore(String),
+    Restored(Result<westlight_core::recovery::Restored, String>),
+    Tidied(westlight_core::recovery::Usage),
+    SetOriginalsDays(u64),
+    SetOriginalsGb(u64),
+    RemoveOverdue,
     Saved(PathBuf, Result<PathBuf, String>),
     Redo,
     /// Leave the picture and lose its changes (from the Leave card).
@@ -499,12 +530,16 @@ impl App {
             save: None,
             tool: None,
             shift: false,
+            originals: Vec::new(),
+            usage: None,
+            confirm_overdue: false,
         };
         if let Some(entry) = app.list.get(index).filter(|_| !args.is_empty()) {
             settings::remember(&entry.path);
         }
         let load = app.show(index);
-        (app, Task::batch([open.map(|_| Message::Opened), load, Task::run(thumbs_made, Message::Thumb)]))
+        let tidy = app.tidy();
+        (app, Task::batch([open.map(|_| Message::Opened), load, tidy, Task::run(thumbs_made, Message::Thumb)]))
     }
 
     /// Start again on what the Open dialog or the recent list chose.
@@ -766,22 +801,23 @@ impl App {
             .editing
             .as_ref()
             .filter(|e| e.path == path)
-            .map(|e| (e.source.clone(), e.icc.clone(), e.history.clone(), e.result.clone()));
+            .map(|e| (e.source.clone(), e.icc.clone(), e.history.clone(), e.result.clone(), e.opened.clone()));
         let job_path = path.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let (source, icc, mut history, now) = match started {
+                    let (source, icc, mut history, now, opened) = match started {
                         Some(found) => found,
                         None => {
+                            let opened = Stamp::of_file(&job_path).ok().map(Arc::new);
                             let (source, icc) = first_frame(&job_path)?;
                             let source = Arc::new(source);
-                            (source.clone(), icc.map(Arc::new), History::default(), source)
+                            (source.clone(), icc.map(Arc::new), History::default(), source, opened)
                         }
                     };
                     history.push(op);
                     let result = Arc::new(westlight_core::edit::apply_one(&now, op));
-                    Ok(Arc::new(Worked::new(source, icc, history, result)))
+                    Ok(Arc::new(Worked::new(source, icc, history, result, opened)))
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -814,12 +850,12 @@ impl App {
     fn rebuild(&mut self, history: History) -> Task<Message> {
         let Some(e) = self.editing.as_ref() else { return Task::none() };
         self.working = true;
-        let (path, source, icc) = (e.path.clone(), e.source.clone(), e.icc.clone());
+        let (path, source, icc, opened) = (e.path.clone(), e.source.clone(), e.icc.clone(), e.opened.clone());
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let result = Arc::new(westlight_core::edit::apply(&source, history.ops()));
-                    Ok(Arc::new(Worked::new(source, icc, history, result)))
+                    Ok(Arc::new(Worked::new(source, icc, history, result, opened)))
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -846,6 +882,50 @@ impl App {
             profile,
         }));
         self.zoom = Zoom::Fit;
+    }
+
+    /// Why Replace original can't be offered for the picture shown, before
+    /// anything is read (spec: only for a source that can be written and
+    /// still matches; the rest is checked when the card opens).
+    fn can_replace(&self) -> Result<(), String> {
+        use westlight_core::Format;
+        let entry = self.current().ok_or_else(String::new)?;
+        if !matches!(entry.format, Format::Jpeg | Format::Png | Format::Webp) {
+            return Err("Replace original works on JPEG, PNG and WebP pictures; save a copy instead.".into());
+        }
+        if self.edits() == 0 {
+            return Err("Make an edit first: there is nothing to replace the original with.".into());
+        }
+        if self.working {
+            return Err("Wait for the edit to finish.".into());
+        }
+        Ok(())
+    }
+
+    /// Put the store of originals right and let go of what is past its
+    /// limits, off the window's thread.
+    fn tidy(&self) -> Task<Message> {
+        let Some(store) = self.settings.store() else { return Task::none() };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    store.tidy(now)
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::Tidied,
+        )
+    }
+
+    /// Read a file's size and time again after Westlight wrote it, so the
+    /// folder watch doesn't take it for someone else's change.
+    fn refresh_entry(&mut self, path: &Path) {
+        if let (Some(entry), Ok(meta)) = (self.list.iter_mut().find(|e| e.path == path), std::fs::metadata(path)) {
+            entry.size = meta.len();
+            entry.modified = meta.modified().ok();
+        }
     }
 
     /// Change a preference and keep it.
@@ -890,7 +970,7 @@ impl App {
         }
         let before = self.notice.as_ref().map(|n| n.words.clone());
         let task = self.step(message);
-        let after = self.notice.as_ref().map(|n| (n.words.clone(), n.undo));
+        let after = self.notice.as_ref().map(|n| (n.words.clone(), n.undo || n.restore.is_some()));
         match after {
             Some((words, undo)) if Some(&words) != before.as_ref() => {
                 self.notice_generation += 1;
@@ -931,6 +1011,7 @@ impl App {
                             | Message::Redo
                             | Message::ResizeOpen
                             | Message::SaveOpen
+                            | Message::ReplaceOpen
                             | Message::ToggleEdit
                             | Message::OpenDialog
                     ) =>
@@ -1187,6 +1268,11 @@ impl App {
                 Task::none()
             }
             Message::Undo if self.editing.as_ref().is_some_and(|e| e.history.can_undo()) => self.undo_edit(),
+            // Straight after Replace original, Undo puts the original back.
+            Message::Undo if self.notice.as_ref().is_some_and(|n| n.restore.is_some()) => {
+                let id = self.notice.as_ref().and_then(|n| n.restore.clone()).unwrap_or_default();
+                self.step(Message::Restore(id))
+            }
             Message::Undo => self.undo_trash(),
             Message::Redo => self.redo_edit(),
             Message::Edit(op) => self.edit(op),
@@ -1198,7 +1284,7 @@ impl App {
                         let saved = self.editing.as_ref().filter(|e| e.path == path).and_then(|e| e.saved.clone());
                         let w = Arc::unwrap_or_clone(worked);
                         self.editing =
-                            Some(Editing { path, source: w.source, icc: w.icc, history: w.history, result: w.result, saved });
+                            Some(Editing { path, source: w.source, icc: w.icc, history: w.history, result: w.result, opened: w.opened, saved });
                     }
                     Ok(_) => self.queued.clear(),
                     Err(why) => {
@@ -1233,9 +1319,20 @@ impl App {
                 }
             }
             Message::CloseRequested => iced::exit(),
-            Message::SaveOpen => {
+            Message::ReplaceFromLeave => {
+                self.waiting = None;
+                self.card = None;
+                self.step(Message::ReplaceOpen)
+            }
+            Message::SaveOpen | Message::ReplaceOpen => {
+                let replace = matches!(message, Message::ReplaceOpen);
+                self.menu = false;
                 let Some(entry) = self.current().cloned() else { return Task::none() };
                 let Some(size) = self.picture_pixels() else { return Task::none() };
+                if replace && let Err(why) = self.can_replace() {
+                    self.notice = Some(Notice::bad(why));
+                    return Task::none();
+                }
                 let output = westlight_core::save::Output::for_format(entry.format);
                 let folder = entry.path.parent().map(Path::to_path_buf).unwrap_or_default();
                 let name = westlight_core::save::copy_name(&entry.path, output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1252,7 +1349,16 @@ impl App {
                     size,
                     lossless: None,
                     encode_again: false,
+                    replace,
+                    replace_check: None,
+                    days: self.settings.originals_days,
                 });
+                if replace && let Some(f) = self.save.as_mut() {
+                    // The same file: keep everything (spec: Replace original
+                    // never removes details by itself).
+                    f.name = entry.name.clone();
+                    f.keep = westlight_core::metadata::Keep { details: true, location: true };
+                }
                 self.card = Some(Card::Save);
                 let pixels = self.editing.as_ref().filter(|e| e.path == entry.path).map(|e| e.result.clone());
                 // Turns and flips only (or nothing) on a JPEG: try the lossless way.
@@ -1285,7 +1391,26 @@ impl App {
                     },
                     |(path, carried, transparent, lossless)| Message::SaveRead(path, carried, transparent, lossless),
                 );
-                Task::batch([focus, read])
+                if !replace {
+                    return Task::batch([focus, read]);
+                }
+                let opened = self.editing.as_ref().filter(|e| e.path == entry.path).and_then(|e| e.opened.clone());
+                let store = self.settings.store();
+                let path = entry.path.clone();
+                let check = Task::perform(
+                    async move {
+                        let job = path.clone();
+                        let out = tokio::task::spawn_blocking(move || match (store, opened) {
+                            (Some(store), Some(opened)) => westlight_core::recovery::check(&store, &job, &opened),
+                            _ => Err("Westlight has no folder to keep the original in, so it can't replace it.".into()),
+                        })
+                        .await
+                        .map_err(|e| e.to_string());
+                        (path, out.and_then(|r| r))
+                    },
+                    |(path, out)| Message::ReplaceChecked(path, out),
+                );
+                Task::batch([read, check])
             }
             Message::SaveRead(path, carried, transparent, lossless) => {
                 if self.current().is_some_and(|e| e.path == path)
@@ -1294,6 +1419,14 @@ impl App {
                     form.carried = carried;
                     form.transparent = transparent;
                     form.lossless = lossless;
+                }
+                Task::none()
+            }
+            Message::ReplaceChecked(path, outcome) => {
+                if self.current().is_some_and(|e| e.path == path)
+                    && let Some(form) = self.save.as_mut().filter(|f| f.replace)
+                {
+                    form.replace_check = Some(outcome);
                 }
                 Task::none()
             }
@@ -1359,6 +1492,139 @@ impl App {
                     form.background = bg;
                 }
                 Task::none()
+            }
+            Message::SaveApply if self.save.as_ref().is_some_and(|f| f.replace) => {
+                let (Some(entry), Some(form)) = (self.current().cloned(), self.save.clone()) else { return Task::none() };
+                if !matches!(form.replace_check, Some(Ok(()))) {
+                    return Task::none();
+                }
+                let Some(e) = self.editing.as_ref().filter(|e| e.path == entry.path) else { return Task::none() };
+                let (Some(opened), Some(store)) = (e.opened.clone(), self.settings.store()) else { return Task::none() };
+                let edited = Some((e.result.clone(), e.icc.clone()));
+                let path = entry.path.clone();
+                self.working = true;
+                Task::perform(
+                    async move {
+                        let job = path.clone();
+                        let out = tokio::task::spawn_blocking(move || {
+                            let bytes = replacement(&job, edited, &form)?;
+                            westlight_core::recovery::replace(&store, &job, &opened, &bytes)
+                        })
+                        .await
+                        .map_err(|e| e.to_string());
+                        (path, out.and_then(|r| r))
+                    },
+                    |(path, out)| Message::Replaced(path, out),
+                )
+            }
+            Message::Replaced(path, outcome) => {
+                self.working = false;
+                match outcome {
+                    Ok(record) => {
+                        self.card = None;
+                        self.save = None;
+                        // The file is now the edited picture: show it as it
+                        // is on disk, with nothing unsaved.
+                        if self.editing.as_ref().is_some_and(|e| e.path == path) {
+                            self.editing = None;
+                        }
+                        self.cache.remove(&path);
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.notice = Some(Notice {
+                            words: format!(
+                                "Replaced \u{201c}{name}\u{201d}. Its original is kept for at least {} days.",
+                                self.settings.originals_days
+                            ),
+                            bad: false,
+                            undo: false,
+                            restore: Some(record.id),
+                        });
+                        if self.current().is_some_and(|e| e.path == path) {
+                            self.refresh_entry(&path);
+                            return self.show(self.index);
+                        }
+                        Task::none()
+                    }
+                    Err(why) => {
+                        self.notice = Some(Notice::bad(why));
+                        Task::none()
+                    }
+                }
+            }
+            Message::Restore(id) => {
+                self.notice = None;
+                let Some(store) = self.settings.store() else { return Task::none() };
+                Task::perform(
+                    async move { tokio::task::spawn_blocking(move || store.restore(&id)).await.map_err(|e| e.to_string()).and_then(|r| r) },
+                    Message::Restored,
+                )
+            }
+            Message::Restored(outcome) => {
+                use westlight_core::recovery::Restored;
+                match outcome {
+                    Ok(Restored::InPlace(path)) => {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.notice = Some(Notice::good(format!("\u{201c}{name}\u{201d} is its original again.")));
+                        self.cache.remove(&path);
+                        if let Some(store) = self.settings.store() {
+                            self.originals = store.originals(&path);
+                        }
+                        if self.current().is_some_and(|e| e.path == path) && self.changes() == 0 {
+                            self.editing = None;
+                            self.refresh_entry(&path);
+                            return self.show(self.index);
+                        }
+                        Task::none()
+                    }
+                    Ok(Restored::Beside(to)) => {
+                        let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.notice = Some(Notice::good(format!(
+                            "The picture had changed since Westlight replaced it, so the original was put beside it as \u{201c}{name}\u{201d}."
+                        )));
+                        if let (Some(store), Some(entry)) = (self.settings.store(), self.current()) {
+                            self.originals = store.originals(&entry.path);
+                        }
+                        Task::none()
+                    }
+                    Err(why) => {
+                        self.notice = Some(Notice::bad(why));
+                        Task::none()
+                    }
+                }
+            }
+            Message::Tidied(usage) => {
+                self.usage = Some(usage);
+                Task::none()
+            }
+            Message::SetOriginalsDays(days) => {
+                self.confirm_overdue = false;
+                let task = self.change(|s| s.originals_days = days);
+                Task::batch([task, self.tidy()])
+            }
+            Message::SetOriginalsGb(gb) => {
+                self.confirm_overdue = false;
+                let task = self.change(|s| s.originals_gb = gb);
+                Task::batch([task, self.tidy()])
+            }
+            Message::RemoveOverdue => {
+                if !self.confirm_overdue {
+                    self.confirm_overdue = true;
+                    return Task::none();
+                }
+                self.confirm_overdue = false;
+                let Some(store) = self.settings.store() else { return Task::none() };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                            store.remove_overdue(now);
+                            store.tidy(now)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    Message::Tidied,
+                )
             }
             Message::SaveApply => {
                 let (Some(entry), Some(form)) = (self.current().cloned(), self.save.clone()) else { return Task::none() };
@@ -1631,6 +1897,7 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Enter if self.card == Some(Card::Save) && self.save.as_ref().is_some_and(|f| f.replace) => self.step(Message::SaveApply),
             Message::Enter => Task::none(),
             Message::SetWallpaper(fit) => {
                 self.choosing_fit = None;
@@ -1757,6 +2024,7 @@ impl App {
                 self.card = Some(Card::Properties);
                 self.rename = self.current().map(|e| e.name.clone()).unwrap_or_default();
                 self.perms = fileops::read(&path);
+                self.originals = self.settings.store().map(|s| s.originals(&path)).unwrap_or_default();
                 Task::batch([self.read_details(), iced::widget::operation::focus(panels::RENAME_ID)])
             }
             Message::RenameText(text) => {
@@ -1812,7 +2080,8 @@ impl App {
             Message::Preferences => {
                 self.menu = false;
                 self.card = Some(Card::Preferences);
-                Task::none()
+                self.confirm_overdue = false;
+                self.tidy()
             }
             Message::SetWrap(on) => self.change(|s| s.wrap = on),
             Message::SetHidePointer(on) => self.change(|s| s.hide_pointer = on),
@@ -1927,6 +2196,7 @@ impl App {
                     words: format!("\u{201c}{}\u{201d} is in the Trash.", entry.name),
                     bad: false,
                     undo: true,
+                    restore: None,
                 });
                 self.trashed = Some((item, entry, index));
                 if self.list.is_empty() {
@@ -1988,7 +2258,7 @@ impl App {
         if let Some(card @ (Card::Recent | Card::Preferences)) = self.card {
             layers = layers.push(match card {
                 Card::Recent => panels::recent(&self.recent),
-                _ => panels::preferences(&self.settings),
+                _ => panels::preferences(&self.settings, self.usage, self.confirm_overdue),
             });
         } else if let (Some(card), Some(entry)) = (self.card, self.current()) {
             layers = layers.push(match card {
@@ -2005,14 +2275,14 @@ impl App {
                         profile: ready.and_then(|l| l.profile.as_deref()),
                     };
                     let details = self.details.as_ref().filter(|(p, _)| *p == entry.path).map(|(_, d)| d);
-                    panels::properties(facts, details, panels::Editable { name: &self.rename, perms: self.perms })
+                    panels::properties(facts, details, panels::Editable { name: &self.rename, perms: self.perms }, &self.originals)
                 }
                 Card::Recent => panels::recent(&self.recent),
-                Card::Preferences => panels::preferences(&self.settings),
-                Card::Leave => panels::leave(&entry.name, self.changes()),
+                Card::Preferences => panels::preferences(&self.settings, self.usage, self.confirm_overdue),
+                Card::Leave => panels::leave(&entry.name, self.changes(), self.can_replace().is_ok()),
                 Card::Save => match &self.save {
                     Some(form) => panels::save(form),
-                    None => panels::leave(&entry.name, self.changes()),
+                    None => panels::leave(&entry.name, self.changes(), self.can_replace().is_ok()),
                 },
                 Card::Resize => panels::resize(&self.resize, self.picture_pixels().unwrap_or((1, 1))),
             });
@@ -2402,7 +2672,7 @@ impl App {
         let more = button(ui::icon("down", 18.0, if has_picture { l.accent } else { ui::disabled(l.accent) }))
             .padding([9, 10])
             .style(ui::outlined)
-            .on_press_maybe(has_picture.then_some(Message::NotYet("Replace original")));
+            .on_press_maybe((has_picture && !self.working).then_some(Message::ReplaceOpen));
         let bar = row![
             container(facts).width(Length::FillPortion(2)),
             container(changes).center_x(Length::FillPortion(1)),
@@ -2450,6 +2720,9 @@ fn view_notice(notice: &Notice) -> Element<'_, Message> {
         .align_y(Alignment::Center);
     if notice.undo {
         line = line.push(button(text("Undo").size(14)).padding([4, 12]).style(ui::outlined).on_press(Message::Undo));
+    }
+    if let Some(id) = &notice.restore {
+        line = line.push(button(text("Restore").size(14)).padding([4, 12]).style(ui::outlined).on_press(Message::Restore(id.clone())));
     }
     line = line.push(button(ui::icon("close", 16.0, l.muted)).padding(6).style(ui::quiet).on_press(Message::Dismiss));
     let card = container(line).padding([8, 14]).style(ui::card);
@@ -2522,6 +2795,37 @@ fn save_copy(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<Pat
     let bytes = save::encode(&req)?;
     save::write_whole(&dest, &bytes, form.confirm_replace)?;
     Ok(dest)
+}
+
+/// The new bytes for Replace original: the same type, every detail kept,
+/// the JPEG's blocks turned when that is all the edits are.
+fn replacement(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<Vec<u8>, String> {
+    use westlight_core::{metadata, save};
+    let keep = metadata::Keep { details: true, location: true };
+    if form.lossless_now()
+        && let Some((op, fit)) = &form.lossless
+    {
+        let original = std::fs::read(path).map_err(|e| format!("The original couldn't be read: {e}"))?;
+        let trim = matches!(fit, westlight_core::lossless::Fit::Trim { .. });
+        return westlight_core::lossless::save(&original, *op, trim, keep);
+    }
+    let (picture, icc) = match edited {
+        Some((p, icc)) => (p, icc.map(|v| (*v).clone())),
+        None => {
+            let (p, icc) = westlight_core::decode::source(path)?;
+            (Arc::new(p), icc)
+        }
+    };
+    let exif = metadata::read(path);
+    let req = save::Request {
+        picture: &picture,
+        output: form.output,
+        quality: form.quality,
+        exif: metadata::rewrite(exif.as_ref(), keep, (picture.width, picture.height)),
+        icc,
+        background: form.background,
+    };
+    save::encode(&req)
 }
 
 /// Whether a message would move off the picture shown, or close the app.

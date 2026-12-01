@@ -147,7 +147,12 @@ pub struct Editable<'a> {
 
 pub const RENAME_ID: &str = "rename";
 
-pub fn properties<'a>(facts: Facts<'a>, details: Option<&'a Details>, edit: Editable<'a>) -> Element<'a, Message> {
+pub fn properties<'a>(
+    facts: Facts<'a>,
+    details: Option<&'a Details>,
+    edit: Editable<'a>,
+    originals: &'a [westlight_core::recovery::Record],
+) -> Element<'a, Message> {
     let l = look();
     let e = facts.entry;
     let changed = edit.name.trim() != e.name && !edit.name.trim().is_empty();
@@ -221,6 +226,20 @@ pub fn properties<'a>(facts: Facts<'a>, details: Option<&'a Details>, edit: Edit
             body = body.push(text("Only the file's owner can change these.").size(13).color(l.muted));
         }
     }
+    if !originals.is_empty() {
+        body = body.push(text("Originals kept by Replace original").size(14).color(l.muted));
+        for r in originals {
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(r.captured);
+            body = body.push(
+                row![
+                    text(format!("{} \u{b7} {}", when(at), crate::size_text(r.before.size))).size(14).width(Length::Fill),
+                    button(text("Restore").size(13)).padding([4, 10]).style(ui::outlined).on_press(Message::Restore(r.id.clone())),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
     card("Properties".into(), body.into(), 500.0)
 }
 
@@ -244,7 +263,7 @@ pub fn recent<'a>(list: &'a [PathBuf]) -> Element<'a, Message> {
 }
 
 /// Preferences: Chris's picks from Ristretto's.
-pub fn preferences<'a>(s: &crate::settings::Settings) -> Element<'a, Message> {
+pub fn preferences<'a>(s: &crate::settings::Settings, usage: Option<westlight_core::recovery::Usage>, confirm: bool) -> Element<'a, Message> {
     let l = look();
     let switch = |on: bool, words: &'static str, message: fn(bool) -> Message| {
         toggler(on).label(words).text_size(14).on_toggle(message)
@@ -271,7 +290,43 @@ pub fn preferences<'a>(s: &crate::settings::Settings) -> Element<'a, Message> {
         slides,
     ]
     .spacing(12);
-    card("Preferences".into(), body.into(), 460.0)
+    // Replace original's store (spec, "Recovery providers").
+    let mut days = row![text("Keep originals").size(14).width(150)].spacing(4).align_y(Alignment::Center);
+    for d in crate::settings::ORIGINALS_DAYS {
+        let style = if d == s.originals_days { ui::gold } else { ui::quiet };
+        days = days.push(button(text(format!("{d}")).size(13)).padding([4, 8]).style(style).on_press(Message::SetOriginalsDays(d)));
+    }
+    days = days.push(text("days").size(13).color(l.muted));
+    let mut room = row![text("Up to").size(14).width(150)].spacing(4).align_y(Alignment::Center);
+    for g in crate::settings::ORIGINALS_GB {
+        let style = if g == s.originals_gb { ui::gold } else { ui::quiet };
+        room = room.push(button(text(format!("{g}")).size(13)).padding([4, 8]).style(style).on_press(Message::SetOriginalsGb(g)));
+    }
+    room = room.push(text("GB").size(13).color(l.muted));
+    let mut body = body.push(days).push(room);
+    match usage {
+        None => body = body.push(text("Looking at the originals kept\u{2026}").size(13).color(l.muted)),
+        Some(u) => {
+            let held = match u.count {
+                0 => "No originals kept.".to_string(),
+                1 => format!("1 original kept, {}.", westlight_core::recovery::size_words(u.bytes)),
+                n => format!("{n} originals kept, {}.", westlight_core::recovery::size_words(u.bytes)),
+            };
+            body = body.push(text(held).size(13).color(l.muted));
+            if u.overdue > 0 {
+                let what = if u.overdue == 1 { "1 is the last original of its picture".to_string() } else { format!("{} are the last originals of their pictures", u.overdue) };
+                body = body.push(
+                    text(format!("{what}, kept past {} days until you remove them.", s.originals_days)).size(13).color(l.muted),
+                );
+                let words = if confirm { "Remove them for good" } else { "Remove\u{2026}" };
+                body = body.push(button(text(words).size(13)).padding([5, 10]).style(if confirm { ui::gold } else { ui::outlined }).on_press(Message::RemoveOverdue));
+                if confirm {
+                    body = body.push(text("Those pictures can't be put back as they were after this.").size(13).color(l.warning));
+                }
+            }
+        }
+    }
+    card("Preferences".into(), body.into(), 520.0)
 }
 
 /// "2,345,678"
@@ -293,13 +348,20 @@ fn when(t: std::time::SystemTime) -> String {
 }
 
 /// Leaving a picture with changes that aren't saved.
-pub fn leave<'a>(name: &str, changes: usize) -> Element<'a, Message> {
+pub fn leave<'a>(name: &str, changes: usize, can_replace: bool) -> Element<'a, Message> {
     let l = look();
     let what = if changes == 1 { "1 change".to_string() } else { format!("{changes} changes") };
     let body = column![
         text(format!("\u{201c}{name}\u{201d} has {what} that aren't saved. Leaving without saving a copy loses them; the original is as it was.")).size(14),
         row![
             button(text("Save a copy\u{2026}").size(14)).padding([8, 14]).style(ui::gold).on_press(Message::SaveFromLeave),
+            button(text("Replace original\u{2026}").size(14))
+                .padding([8, 14])
+                .style(ui::outlined)
+                .on_press_maybe(can_replace.then_some(Message::ReplaceFromLeave)),
+        ]
+        .spacing(10),
+        row![
             space::horizontal(),
             button(text("Keep editing (Esc)").size(14)).padding([8, 14]).style(ui::quiet).on_press(Message::Escape),
             button(text("Discard changes (D)").size(14)).padding([8, 14]).style(ui::outlined).on_press(Message::Discard),
@@ -308,7 +370,7 @@ pub fn leave<'a>(name: &str, changes: usize) -> Element<'a, Message> {
     ]
     .spacing(16);
     let _ = l;
-    card("Leave your changes?".into(), body.into(), 440.0)
+    card("Leave your changes?".into(), body.into(), 480.0)
 }
 
 pub const RESIZE_WIDTH_ID: &str = "resize-width";
@@ -365,7 +427,11 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
         let style = if o == form.output { ui::gold } else { ui::quiet };
         types = types.push(button(text(o.label()).size(13)).padding([4, 12]).style(style).on_press(Message::SaveOutput(o)));
     }
-    let mut body = column![
+    let mut body = if form.replace {
+        column![text(format!("\u{201c}{}\u{201d} is replaced by the edited picture. Photo details, location and colour profile are kept.", form.name)).size(14)]
+            .spacing(10)
+    } else {
+        column![
         row![label("Name"), text_input("Name", &form.name).id(SAVE_NAME_ID).size(14).padding([5, 8]).on_input(Message::SaveName).on_submit(Message::SaveApply)]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -378,7 +444,8 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
         .align_y(Alignment::Center),
         types,
     ]
-    .spacing(10);
+    .spacing(10)
+    };
     use westlight_core::lossless::Fit;
     let jpeg = form.output == Output::Jpeg;
     match (&form.lossless, jpeg) {
@@ -430,6 +497,11 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
         body = body.push(text("JPEG can't keep see-through parts: they are filled with the colour chosen.").size(13).color(l.warning));
     }
     match &form.carried {
+        _ if form.replace => {
+            if form.carried.as_ref().is_some_and(|c| c.maker_notes) && !form.lossless_now() {
+                body = body.push(text("The camera's own notes (maker notes) aren't kept when the picture is encoded again.").size(13).color(l.muted));
+            }
+        }
         None => body = body.push(text("Reading the photo details\u{2026}").size(13).color(l.muted)),
         Some(c) => {
             if c.details > 0 {
@@ -464,6 +536,28 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
     body = body.push(text(facts).size(13).color(l.muted));
     if form.confirm_replace {
         body = body.push(text(format!("\u{201c}{}\u{201d} is already there. Save again to replace it.", form.name.trim())).size(13).color(l.warning));
+    }
+    if form.replace {
+        let ready = matches!(form.replace_check, Some(Ok(())));
+        body = body.push(match &form.replace_check {
+            None => text("Checking the file\u{2026}").size(13).color(l.muted),
+            Some(Ok(())) => text(format!(
+                "The original is kept first, for at least {} days: Restore from the notice afterwards or from Properties. It is kept on this disk, so it isn't a backup.",
+                form.days
+            ))
+            .size(13)
+            .color(l.muted),
+            Some(Err(why)) => text(why.clone()).size(13).color(l.warning),
+        });
+        body = body.push(
+            row![
+                space::horizontal(),
+                button(text("Cancel").size(14)).padding([8, 14]).style(ui::quiet).on_press(Message::Escape),
+                button(text("Replace original").size(14)).padding([8, 14]).style(ui::gold).on_press_maybe(ready.then_some(Message::SaveApply)),
+            ]
+            .spacing(10),
+        );
+        return card("Replace the original".into(), body.into(), 520.0);
     }
     body = body.push(
         row![
