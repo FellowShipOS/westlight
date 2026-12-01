@@ -47,7 +47,7 @@ before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
 | Open dialog (Ctrl+O, the ⋮ menu, and a button in an empty window), through zenity as Settings does | `crates/westlight/src/main.rs` |
 | The Strider handoff: before Strider opens a file it notes the files it shows, in its order and filter, in a private runtime file; Westlight started for one of them within 30 seconds goes through those pictures in that order | `crates/strider-view` |
 | Notices go away by themselves (12 seconds when they offer Undo) | `crates/westlight/src/main.rs` |
-| Unit tests (core, ordering, zoom, opening and following the folder, handoff note, colour conversion, keys) and a nested-session test of 28 steps (16 at the end of Phase 1) with screenshots, including Strider double-clicking a picture that opens in Westlight | `tests/westlight.sh` |
+| Unit tests (core, ordering, zoom, opening and following the folder, handoff note, colour conversion, keys) and a nested-session test of 30 steps (16 at the end of Phase 1) with screenshots, including Strider double-clicking a picture that opens in Westlight | `tests/westlight.sh` |
 
 Everything in the Edit panel, and Save copy and its menu, are on screen but
 not built (Phase 2 onwards): they say so when chosen. Four of the panel's entries came from
@@ -85,8 +85,20 @@ and its icon are not in the image, and Ristretto stays the default.
 | Crop (C): the picture fitted with the kept rectangle clear and the rest shaded, a rule-of-thirds grid, eight handles; corners and edges drag, inside moves it, outside starts a new one, all kept inside the picture; Freeform, Original, Square, 4:3, 3:2 and 16:9 (turned to suit a portrait picture), held through every drag; the pixel size in the panel; Apply (Enter) or Cancel (Esc) | `crates/westlight/src/tools.rs` |
 | Straighten (L): −45° to +45° by slider, typing, the panel's ±0.1° and ±1° buttons, or the arrows (Shift for 1°); drawing along a line makes it level or upright, whichever is nearer; the picture turned on screen with a grid, and what will be kept clear; the largest rectangle of the picture's shape by default, or of any shape; the size after shown before Apply; one bicubic resample from the pixels before the turn, on every processor; opened again right after a straighten, it starts from that angle and replaces it, so the pixels are turned once | `crates/westlight-core/src/straighten.rs`, `crates/westlight/src/tools.rs` |
 
-Next in Phase 2: Replace original with the standalone store; a full-disk
-write test; XMP and IPTC (not carried yet).
+| Replace original (the menu beside Save copy, or the Leave card) for JPEG, PNG and WebP with edits: checks the file is still the one opened (SHA-256 taken when editing began), that Westlight may write it and its folder, and that the store has room; keeps the original first (`capturing`), writes the new file whole with the original's permissions, reads it back (a replacement that can't be read puts the original back), then notes it `kept`. Same type, every detail, the location and the colour profile kept; JPEG turns and flips without loss as in Save copy. Enter confirms | `crates/westlight-core/src/recovery.rs`, `crates/westlight/src/main.rs` |
+| The standalone store of originals: `$XDG_DATA_HOME/westlight/originals` (0700), each original and its version 1 record private (0600); put right on start after a crash (still the original: the record goes; replaced: kept); older originals let go after the days kept and to stay within the size, never the last of a picture unasked | `crates/westlight-core/src/recovery.rs` |
+| Restore: from the notice after replacing (Restore, or Ctrl+Z straight after) and from Properties, which lists the originals kept; over the file when it is still what Westlight wrote (or gone), otherwise beside it as "name (original).ext" | `crates/westlight-core/src/recovery.rs`, `crates/westlight/src/panels.rs` |
+| Preferences: keep originals 7 to 365 days (30) and up to 1 to 20 GB (2); what the store holds; the last originals of pictures past the days, removed only by a button pressed twice | `crates/westlight/src/settings.rs`, `panels.rs` |
+
+Next in Phase 2: a full-disk write test; XMP and IPTC (not carried yet);
+the Rewind provider when the service's client is ready.
+
+How "never deleting the most recent original of a file without warning"
+was read (for Chris to confirm): an original that is the newest of its
+picture is never removed by age or size; once past the days kept it is
+counted in Preferences ("kept past 30 days until you remove them") and goes
+only by a button pressed twice. When only such originals fill the store,
+Replace original says the store is full and points to Preferences.
 
 Known limits of Crop and Straighten: a straighten is replaced only when it is
 the last edit; one made before a crop or resize is followed by a second turn
@@ -438,7 +450,7 @@ Westlight talks to recovery through one internal interface with two implementati
 - **Rewind (FellowshipOS, when the service exists):** Westlight asks the Rewind service to capture the file before writing, following its write protocol (capture, durable journal, then mutate). The replacement appears in System Manager's Activity and Rewind as a Westlight task. Rewind's conflict rules apply on restore.
 - **Westlight's own store (standalone, or Rewind absent):** the original file is copied, not moved, into `$XDG_DATA_HOME/westlight/originals/`, with a small record (original path, time, hashes of before and after, file permissions). Restore puts it back, checking first that the current file is still the one Westlight wrote; if not, it restores beside it instead of overwriting.
 
-The standalone record format is documented and versioned so Rewind can import it later, and the two never both capture the same replacement. Retention for the standalone store (Chris, 2026-11-30): keep originals for 30 days and within 2 GB, never deleting the most recent original of a file without warning; both are settings. If the store is full or the disk lacks space for the copy, Replace original is unavailable and says why.
+The standalone record format is documented and versioned so Rewind can import it later (version 1 is described at the top of `crates/westlight-core/src/recovery.rs`: format, version, id, app, path, file, captured, state `capturing` or `kept`, before and after as size and SHA-256, mode, modified), and the two never both capture the same replacement. Retention for the standalone store (Chris, 2026-11-30): keep originals for 30 days and within 2 GB, never deleting the most recent original of a file without warning; both are settings. If the store is full or the disk lacks space for the copy, Replace original is unavailable and says why.
 
 Recovery copies are private (mode 0600, directory 0700). They are not backups: losing the disk loses them, and the dialog does not claim otherwise.
 
@@ -595,7 +607,7 @@ Estimates are for one developer working with an AI assistant at the pace of rece
 | --- | --- | --- | --- |
 | 0. Planning and verification | Ristretto coverage check in the VM; Strider handoff design; shared crate plan; crate layout; Rewind interface draft aligned with the system AI and Rewind plan; library choices for decode, lossless JPEG, metadata, colour and resampling; working colour space; reference hardware recorded | 1–1.5 weeks | Chris approves the plan, coverage table, and library choices |
 | 1. Viewer foundation | Shared crates extracted from Strider; open, decode, orientation, zoom, fullscreen, filmstrip, Strider order and handoff, slideshow, trash, copy, open with, wallpaper, properties; TIFF and SVG viewing | 3–4 weeks (code done 2026-11-30; VM and Dell checks left) | Viewer half of the coverage table demonstrated in the VM |
-| 2. Local editor and saving | (Under way: rotate, flip, resize, crop, straighten, undo and redo, the Leave warning, Save copy, lossless JPEG.) Crop, rotate, straighten, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4.5–7 weeks | Editing and saving acceptance rows pass; metadata table verified |
+| 2. Local editor and saving | (Under way: rotate, flip, resize, crop, straighten, undo and redo, the Leave warning, Save copy, lossless JPEG, Replace original with the standalone store.) Crop, rotate, straighten, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4.5–7 weeks | Editing and saving acceptance rows pass; metadata table verified |
 | 3. Adjust and annotate | Light and color (six controls, histogram, compare, full-resolution apply); Annotate (seven marks, objects until Done, text) | 5–7 weeks | Light and color and Annotate rows pass |
 | 4. Local AI evaluation | Run candidate inpainting models on the photo set and the Dell; licence and packaging review; written report | 2–3 weeks (can overlap Phases 2–3) | Chris chooses the local model and whether a local generative backend is pursued |
 | 5. Smart erase | Selection tools, adapter interface, region/scale/align/composite pipeline, local backend package, candidate review, detail notice | 3–4 weeks | AI acceptance rows pass with the local backend |
