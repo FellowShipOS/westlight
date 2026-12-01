@@ -89,8 +89,9 @@ and its icon are not in the image, and Ristretto stays the default.
 | The standalone store of originals: `$XDG_DATA_HOME/westlight/originals` (0700), each original and its version 1 record private (0600); put right on start after a crash (still the original: the record goes; replaced: kept); older originals let go after the days kept and to stay within the size, never the last of a picture unasked | `crates/westlight-core/src/recovery.rs` |
 | Restore: from the notice after replacing (Restore, or Ctrl+Z straight after) and from Properties, which lists the originals kept; over the file when it is still what Westlight wrote (or gone), otherwise beside it as "name (original).ext" | `crates/westlight-core/src/recovery.rs`, `crates/westlight/src/panels.rs` |
 | Preferences: keep originals 7 to 365 days (30) and up to 1 to 20 GB (2); what the store holds; the last originals of pictures past the days, removed only by a button pressed twice | `crates/westlight/src/settings.rs`, `panels.rs` |
+| A full disk, tested on a real one: each test runs again in a private namespace with a small tmpfs (`unshare --user --mount`, no root), filled until writes fail. Save copy over a file and as a new one, Replace original, and Restore each fail saying there isn't room, leave the file as it was and nothing half-written beside it; a replacement that fails keeps nothing in the store; a full store disk refuses before the picture is touched; with room again the same action goes through. Where namespaces are refused the tests say "skipped" (`WESTLIGHT_NEED_SMALL_DISK=1` makes that a failure). Fixed on the way: the store's part-written files are removed when a write fails, and a replacement whose note can't be brought up to date is reported as done (it is; the next start notes it, as after a crash) | `crates/westlight-core/src/smalldisk.rs`, `save.rs`, `recovery.rs` |
 
-Next in Phase 2: a full-disk write test; XMP and IPTC (not carried yet);
+Next in Phase 2: XMP and IPTC (not carried yet);
 the Rewind provider when the service's client is ready.
 
 How "never deleting the most recent original of a file without warning"
