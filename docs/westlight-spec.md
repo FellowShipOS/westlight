@@ -68,6 +68,22 @@ the filter); the Open dialog needs zenity; built standalone (without the
 `fellowship` feature), Copy and Set as Wallpaper are greyed out. Westlight
 and its icon are not in the image, and Ristretto stays the default.
 
+## Phase 2 (local editor), started 2026-11-30
+
+| Done | Where |
+| --- | --- |
+| The edit model: operations on the upright full-size pixels (quarter turns, flips, crop, resize), Undo and Redo, the size after the edits, and whether only lossless edits are pending | `crates/westlight-core/src/edit.rs` |
+| Rotate left and right (Shift+R, R), Flip left to right (H) and upside down (V), Resize (S: width and height, the shape kept by default, 25 to 200%, a word when enlarging) from the Edit panel; edits worked out off the window's thread and queued in order | `crates/westlight/src/main.rs`, `panels.rs` |
+| Undo and Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, and the panel's buttons); the change count and "lossless" in the status bar; a star in the title while there are changes | `crates/westlight/src/main.rs` |
+| Leaving a picture with changes (next, previous, the filmstrip, Trash, Open, recent, Open With, slideshow, quitting, closing the window) asks first: Keep editing (Esc) or Discard changes (D). A file changed on disk under the edits keeps the edits and says so | `crates/westlight/src/main.rs` |
+| SVG, TIFF and animated pictures can't be edited, and say why | `crates/westlight/src/main.rs` |
+
+Next in Phase 2: Crop and Straighten on the canvas; Save copy (format,
+quality, metadata per the save path table) with the photo-details writer;
+the lossless JPEG path once Chris has chosen its engine; Replace original
+with the standalone store; write-failure tests. Until Save copy lands, edits
+can only be undone or discarded, and the Leave card says so.
+
 # Product goals
 
 A user should be able to open a photo, make a small edit, and save it (as a copy or over the original, with a way back) without learning a painting application or importing a photo library.
@@ -568,7 +584,7 @@ Estimates are for one developer working with an AI assistant at the pace of rece
 | --- | --- | --- | --- |
 | 0. Planning and verification | Ristretto coverage check in the VM; Strider handoff design; shared crate plan; crate layout; Rewind interface draft aligned with the system AI and Rewind plan; library choices for decode, lossless JPEG, metadata, colour and resampling; working colour space; reference hardware recorded | 1–1.5 weeks | Chris approves the plan, coverage table, and library choices |
 | 1. Viewer foundation | Shared crates extracted from Strider; open, decode, orientation, zoom, fullscreen, filmstrip, Strider order and handoff, slideshow, trash, copy, open with, wallpaper, properties; TIFF and SVG viewing | 3–4 weeks (code done 2026-11-30; VM and Dell checks left) | Viewer half of the coverage table demonstrated in the VM |
-| 2. Local editor and saving | Crop, rotate, straighten, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4.5–7 weeks | Editing and saving acceptance rows pass; metadata table verified |
+| 2. Local editor and saving | (Under way: rotate, flip, resize, undo and redo, the Leave warning.) Crop, rotate, straighten, flip, resize, undo and redo; lossless JPEG path with trim notice; export; metadata categories and save path table; Replace original with the standalone store; write failure tests | 4.5–7 weeks | Editing and saving acceptance rows pass; metadata table verified |
 | 3. Adjust and annotate | Light and color (six controls, histogram, compare, full-resolution apply); Annotate (seven marks, objects until Done, text) | 5–7 weeks | Light and color and Annotate rows pass |
 | 4. Local AI evaluation | Run candidate inpainting models on the photo set and the Dell; licence and packaging review; written report | 2–3 weeks (can overlap Phases 2–3) | Chris chooses the local model and whether a local generative backend is pursued |
 | 5. Smart erase | Selection tools, adapter interface, region/scale/align/composite pipeline, local backend package, candidate review, detail notice | 3–4 weeks | AI acceptance rows pass with the local backend |
