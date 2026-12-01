@@ -170,10 +170,17 @@ fn name_of(path: &Path) -> String {
 /// Write a private file whole: a hidden file synced, then renamed.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(".{}.part", name_of(path)));
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        // A full disk leaves no part-written file taking the space.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Free bytes on the disk holding `dir`.
@@ -491,7 +498,11 @@ pub fn replace(store: &dyn Recovery, path: &Path, opened: &Stamp, bytes: &[u8]) 
             }
         };
     }
-    store.kept(&record, Stamp::of(bytes))
+    // The picture is replaced and its original kept; if the note can't be
+    // brought up to date (the store's disk filled meanwhile), the start
+    // after puts it right, as after a crash, so this still counts as done.
+    let after = Stamp::of(bytes);
+    Ok(store.kept(&record, after.clone()).unwrap_or(Record { state: State::Kept, after: Some(after), ..record }))
 }
 
 #[cfg(test)]
@@ -570,6 +581,121 @@ mod tests {
         assert!(err.contains("put back"), "{err}");
         assert_eq!(std::fs::read(&pic).unwrap(), before);
         assert!(store.records().is_empty());
+    }
+
+    /// A picture of `kib` KiB that decodes (noise, so PNG can't shrink it).
+    fn png_of(kib: usize, seed: u32) -> Vec<u8> {
+        let side = ((kib * 1024 / 3) as f64).sqrt() as u32 + 1;
+        let mut x = seed.wrapping_mul(2654435761).max(1);
+        let img = image::RgbImage::from_fn(side, side, |_, _| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            image::Rgb([x as u8, (x >> 8) as u8, (x >> 16) as u8])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn a_full_disk_while_replacing_leaves_the_original_and_keeps_nothing() {
+        crate::smalldisk::with_small_disks("recovery::tests::a_full_disk_while_replacing_leaves_the_original_and_keeps_nothing", &[512], |disks| {
+            let d = &disks[0];
+            let store = Store::new(scratch("fulldisk-replace").join("originals"), Limits::default());
+            let pic = d.join("pic.png");
+            let before = png_of(100, 1);
+            std::fs::write(&pic, &before).unwrap();
+            let opened = Stamp::of(&before);
+            crate::smalldisk::fill(d, "filler");
+            let err = replace(&store, &pic, &opened, &png_of(200, 2)).unwrap_err();
+            assert!(err.contains("isn't room on the disk"), "{err}");
+            assert_eq!(std::fs::read(&pic).unwrap(), before, "the original is as it was");
+            assert_eq!(crate::smalldisk::names(d), ["filler", "pic.png"], "nothing half-written beside it");
+            assert!(store.records().is_empty(), "no original kept for a replacement that didn't happen");
+            assert!(crate::smalldisk::names(&store.dir).is_empty(), "and no copy of it left in the store");
+        });
+    }
+
+    #[test]
+    fn a_full_disk_while_restoring_leaves_the_replacement_and_its_original() {
+        crate::smalldisk::with_small_disks("recovery::tests::a_full_disk_while_restoring_leaves_the_replacement_and_its_original", &[512], |disks| {
+            let d = &disks[0];
+            let store = Store::new(scratch("fulldisk-restore").join("originals"), Limits::default());
+            let pic = d.join("pic.png");
+            let before = png_of(150, 3);
+            std::fs::write(&pic, &before).unwrap();
+            let smaller = png_of(20, 4);
+            let record = replace(&store, &pic, &Stamp::of(&before), &smaller).unwrap();
+            crate::smalldisk::fill(d, "filler");
+            let err = store.restore(&record.id).unwrap_err();
+            assert!(err.contains("isn't room on the disk"), "{err}");
+            assert_eq!(std::fs::read(&pic).unwrap(), smaller, "the replacement stays whole");
+            assert_eq!(crate::smalldisk::names(d), ["filler", "pic.png"]);
+            assert_eq!(store.originals(&pic).len(), 1, "the original is still kept");
+            // With room again, it goes back.
+            std::fs::remove_file(d.join("filler")).unwrap();
+            assert_eq!(store.restore(&record.id).unwrap(), Restored::InPlace(pic.clone()));
+            assert_eq!(std::fs::read(&pic).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn a_full_store_disk_refuses_before_the_picture_is_touched() {
+        crate::smalldisk::with_small_disks("recovery::tests::a_full_store_disk_refuses_before_the_picture_is_touched", &[256], |disks| {
+            let store = Store::new(disks[0].join("originals"), Limits::default());
+            let d = scratch("fulldisk-store");
+            let pic = d.join("pic.png");
+            let before = png_of(30, 5);
+            std::fs::write(&pic, &before).unwrap();
+            let opened = Stamp::of(&before);
+            crate::smalldisk::fill(&disks[0], "filler");
+            let err = check(&store, &pic, &opened).unwrap_err();
+            assert!(err.contains("isn't room on the disk to keep the original"), "{err}");
+            assert!(replace(&store, &pic, &opened, &png_of(30, 6)).is_err());
+            assert_eq!(std::fs::read(&pic).unwrap(), before);
+            assert!(crate::smalldisk::names(&store.dir).is_empty(), "nothing part-written in the store");
+        });
+    }
+
+    /// The store, except that the note after replacing can't be written.
+    struct NoteFails(Store);
+
+    impl Recovery for NoteFails {
+        fn room_for(&self, size: u64) -> Result<(), String> {
+            self.0.room_for(size)
+        }
+        fn capture(&self, path: &Path, bytes: &[u8], mode: u32, modified: u64) -> Result<Record, String> {
+            self.0.capture(path, bytes, mode, modified)
+        }
+        fn kept(&self, _: &Record, _: Stamp) -> Result<Record, String> {
+            Err("No space left on device".into())
+        }
+        fn abandon(&self, record: &Record) {
+            self.0.abandon(record)
+        }
+        fn originals(&self, path: &Path) -> Vec<Record> {
+            self.0.originals(path)
+        }
+        fn restore(&self, id: &str) -> Result<Restored, String> {
+            self.0.restore(id)
+        }
+    }
+
+    #[test]
+    fn a_replacement_whose_note_cant_be_written_still_counts_and_is_put_right() {
+        let (_d, store, pic) = setup("note-fails");
+        let before = std::fs::read(&pic).unwrap();
+        let new = png([0, 9, 0]);
+        let failing = NoteFails(Store::new(store.dir.clone(), Limits::default()));
+        let record = replace(&failing, &pic, &Stamp::of(&before), &new).unwrap();
+        assert_eq!(record.state, State::Kept, "the replacement happened, so it isn't reported as failed");
+        assert_eq!(std::fs::read(&pic).unwrap(), new);
+        // The next start notes it kept, and Restore puts the original back.
+        store.tidy(now());
+        assert_eq!(store.originals(&pic).len(), 1);
+        assert_eq!(store.restore(&record.id).unwrap(), Restored::InPlace(pic.clone()));
+        assert_eq!(std::fs::read(&pic).unwrap(), before);
     }
 
     #[test]

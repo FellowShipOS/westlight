@@ -313,6 +313,29 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
+    #[test]
+    fn a_full_disk_leaves_the_old_file_and_nothing_half_written() {
+        crate::smalldisk::with_small_disks("save::tests::a_full_disk_leaves_the_old_file_and_nothing_half_written", &[256], |disks| {
+            let d = &disks[0];
+            let dest = d.join("a.png");
+            let old = vec![7u8; 64 * 1024];
+            write_whole(&dest, &old, false).unwrap();
+            crate::smalldisk::fill(d, "filler");
+            let big = vec![9u8; 128 * 1024];
+            // Over the existing file, and as a new one.
+            let over = write_whole(&dest, &big, true).unwrap_err();
+            assert!(over.contains("isn't room on the disk"), "{over}");
+            let new = write_whole(&d.join("b.png"), &big, false).unwrap_err();
+            assert!(new.contains("isn't room on the disk"), "{new}");
+            assert_eq!(std::fs::read(&dest).unwrap(), old, "the old file is as it was");
+            assert_eq!(crate::smalldisk::names(d), ["a.png", "filler"], "no hidden or part-written file left");
+            // With room again, the same save goes through.
+            std::fs::remove_file(d.join("filler")).unwrap();
+            write_whole(&dest, &big, true).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), big);
+        });
+    }
+
     unsafe extern "C" {
         #[link_name = "getuid"]
         fn libc_getuid() -> u32;
