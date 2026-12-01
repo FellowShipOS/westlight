@@ -94,7 +94,7 @@ Next in Phase 2: a full-disk write test; XMP and IPTC (not carried yet);
 the Rewind provider when the service's client is ready.
 
 How "never deleting the most recent original of a file without warning"
-was read (for Chris to confirm): an original that is the newest of its
+was read (Chris confirmed, 2026-12-01): an original that is the newest of its
 picture is never removed by age or size; once past the days kept it is
 counted in Preferences ("kept past 30 days until you remove them") and goes
 only by a button pressed twice. When only such originals fill the store,
@@ -450,7 +450,7 @@ Westlight talks to recovery through one internal interface with two implementati
 - **Rewind (FellowshipOS, when the service exists):** Westlight asks the Rewind service to capture the file before writing, following its write protocol (capture, durable journal, then mutate). The replacement appears in System Manager's Activity and Rewind as a Westlight task. Rewind's conflict rules apply on restore.
 - **Westlight's own store (standalone, or Rewind absent):** the original file is copied, not moved, into `$XDG_DATA_HOME/westlight/originals/`, with a small record (original path, time, hashes of before and after, file permissions). Restore puts it back, checking first that the current file is still the one Westlight wrote; if not, it restores beside it instead of overwriting.
 
-The standalone record format is documented and versioned so Rewind can import it later (version 1 is described at the top of `crates/westlight-core/src/recovery.rs`: format, version, id, app, path, file, captured, state `capturing` or `kept`, before and after as size and SHA-256, mode, modified), and the two never both capture the same replacement. Retention for the standalone store (Chris, 2026-11-30): keep originals for 30 days and within 2 GB, never deleting the most recent original of a file without warning; both are settings. If the store is full or the disk lacks space for the copy, Replace original is unavailable and says why.
+The standalone record format is documented and versioned so Rewind can import it later (version 1 is described at the top of `crates/westlight-core/src/recovery.rs`: format, version, id, app, path, file, captured, state `capturing` or `kept`, before and after as size and SHA-256, mode, modified), and the two never both capture the same replacement. Retention for the standalone store (Chris, 2026-11-30): keep originals for 30 days and within 2 GB, never deleting the most recent original of a file without warning; both are settings. The most recent original of a picture is never removed by age or size; past the days kept it is listed in Preferences and removed only by a button pressed twice (Chris, 2026-12-01). If the store is full or the disk lacks space for the copy, Replace original is unavailable and says why.
 
 Recovery copies are private (mode 0600, directory 0700). They are not backups: losing the disk loses them, and the dialog does not claim otherwise.
 
