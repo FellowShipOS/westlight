@@ -19,6 +19,7 @@ This revision records Chris's decisions of November 30, 2026. Those decisions **
 | AI output size | Every adapter's contract declares its sizing. Westlight defines crop, scaling, alignment, and compositing, and flags results that lost source detail |
 | Metadata | Explicit per save path. EXIF and GPS are handled separately from orientation and colour profiles. Removing everything to simplify release one is not acceptable |
 | Default viewer | Westlight replaces Ristretto only after a demonstrated feature coverage check (see "Replacing the current viewer") |
+| Phase 2 choices (2026-11-30) | Photo details are written by Westlight's own Rust code (the original EXIF carried, orientation and size corrected, the stale thumbnail dropped, details or location removed on request), not exiv2, whose GPL licence would bind the binary. Save copy keeps the location by default, with a visible toggle. The standalone store keeps originals 30 days within 2 GB, both settings |
 | Panel additions | From Chris's mockup, **Light and color**, **Straighten**, **Annotate** and **Ask AI** join the plan (Chris, 2026-11-30). Annotate means marks and text on a picture, not a painting program; Ask AI goes through the system AI service |
 
 # Progress
@@ -268,7 +269,7 @@ Maker notes and unrecognized fields are kept only on lossless transforms, where 
 
 Replace original never removes metadata implicitly; removing details from the original is a separate, explicit Remove metadata action with its own confirmation.
 
-The toggles in the save dialog show the default state, and the dialog lists the fields found (for example "Location: 51.75, −1.26"). Whether location should default to off for Save copy is an open decision for Chris.
+The toggles in the save dialog show the default state, and the dialog lists the fields found (for example "Location: 51.75, −1.26"). Location defaults to kept on Save copy (Chris, 2026-11-30).
 
 The set of supported fields is defined and tested before release. Westlight does not promise byte-for-byte metadata preservation except on lossless transforms.
 
@@ -410,7 +411,7 @@ Westlight talks to recovery through one internal interface with two implementati
 - **Rewind (FellowshipOS, when the service exists):** Westlight asks the Rewind service to capture the file before writing, following its write protocol (capture, durable journal, then mutate). The replacement appears in System Manager's Activity and Rewind as a Westlight task. Rewind's conflict rules apply on restore.
 - **Westlight's own store (standalone, or Rewind absent):** the original file is copied, not moved, into `$XDG_DATA_HOME/westlight/originals/`, with a small record (original path, time, hashes of before and after, file permissions). Restore puts it back, checking first that the current file is still the one Westlight wrote; if not, it restores beside it instead of overwriting.
 
-The standalone record format is documented and versioned so Rewind can import it later, and the two never both capture the same replacement. Retention for the standalone store: keep originals for a set period (proposal: 30 days) and within a size budget (proposal: 2 GB), never deleting the most recent original of a file without warning; both are settings. If the store is full or the disk lacks space for the copy, Replace original is unavailable and says why.
+The standalone record format is documented and versioned so Rewind can import it later, and the two never both capture the same replacement. Retention for the standalone store (Chris, 2026-11-30): keep originals for 30 days and within 2 GB, never deleting the most recent original of a file without warning; both are settings. If the store is full or the disk lacks space for the copy, Replace original is unavailable and says why.
 
 Recovery copies are private (mode 0600, directory 0700). They are not backups: losing the disk loses them, and the dialog does not claim otherwise.
 
@@ -587,8 +588,7 @@ Dependencies outside Westlight:
 
 Chris should settle these before the relevant phase:
 
-- Default for "Keep location" on Save copy (Phase 2).
-- Standalone recovery store retention and size budget (Phase 2).
+- The engine for lossless JPEG rotate and flip (Phase 2): libturbojpeg is proposed (the engine jpegtran uses, a small Debian library); the jpegtran program, or a transform of our own, are the alternatives. Chris asked for the trade-offs before choosing.
 - Local model choice and whether to pursue a local generative backend (end of Phase 4).
 - Initial cloud provider and acceptable per-edit cost; whether cloud waits for the system AI service (Phase 6).
 - Whether the six Light and color controls are the right set, and whether automatic light comes sooner (Phase 3).
