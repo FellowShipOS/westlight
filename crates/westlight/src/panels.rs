@@ -356,7 +356,7 @@ pub const SAVE_NAME_ID: &str = "save-name";
 
 /// Save copy (spec, "Save"): name, folder, type, quality, what details
 /// the copy keeps, and what becomes of transparency.
-pub fn save<'a>(form: &'a crate::SaveForm, unedited_jpeg: bool) -> Element<'a, Message> {
+pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
     use westlight_core::save::Output;
     let l = look();
     let label = |words: &'static str| text(words).size(14).color(l.muted).width(110);
@@ -379,7 +379,37 @@ pub fn save<'a>(form: &'a crate::SaveForm, unedited_jpeg: bool) -> Element<'a, M
         types,
     ]
     .spacing(10);
-    if form.output.has_quality() {
+    use westlight_core::lossless::Fit;
+    let jpeg = form.output == Output::Jpeg;
+    match (&form.lossless, jpeg) {
+        (Some((_, Fit::Perfect)), true) => {
+            let mut choices = row![label("Quality")].spacing(6).align_y(Alignment::Center);
+            for (words, again) in [("Keep every bit (lossless)", false), ("Encode again", true)] {
+                let style = if form.encode_again == again { ui::gold } else { ui::quiet };
+                choices = choices.push(button(text(words).size(13)).padding([4, 10]).style(style).on_press(Message::SaveEncodeAgain(again)));
+            }
+            body = body.push(choices);
+        }
+        (Some((_, Fit::Trim { columns, rows })), true) => {
+            let lost = match (*columns, *rows) {
+                (0, r) => format!("{r} rows of pixels at an edge"),
+                (c, 0) => format!("{c} columns of pixels at an edge"),
+                (c, r) => format!("{c} columns and {r} rows of pixels at the edges"),
+            };
+            body = body.push(text(format!("Turning this JPEG without losing quality trims {lost}, because its size isn't a whole number of JPEG blocks.")).size(13).color(l.warning));
+            let mut choices = row![label("Choose")].spacing(6).align_y(Alignment::Center);
+            for (words, again) in [("Trim (no quality lost)", false), ("Encode again (every pixel kept)", true)] {
+                let style = if form.encode_again == again { ui::gold } else { ui::quiet };
+                choices = choices.push(button(text(words).size(13)).padding([4, 10]).style(style).on_press(Message::SaveEncodeAgain(again)));
+            }
+            body = body.push(choices);
+        }
+        (Some((_, Fit::No(why))), true) => {
+            body = body.push(text(format!("This JPEG can't be turned without loss ({why}), so it is encoded again.")).size(13).color(l.muted));
+        }
+        _ => {}
+    }
+    if form.output.has_quality() && !form.lossless_now() {
         body = body.push(
             row![
                 label("Quality"),
@@ -413,7 +443,7 @@ pub fn save<'a>(form: &'a crate::SaveForm, unedited_jpeg: bool) -> Element<'a, M
                         .on_toggle(Message::SaveKeepLocation),
                 );
             }
-            if c.maker_notes && form.keep.details {
+            if c.maker_notes && form.keep.details && !form.lossless_now() {
                 body = body.push(text("The camera's own notes (maker notes) aren't kept.").size(13).color(l.muted));
             }
             if c.details == 0 && c.location.is_none() {
@@ -421,8 +451,14 @@ pub fn save<'a>(form: &'a crate::SaveForm, unedited_jpeg: bool) -> Element<'a, M
             }
         }
     }
-    let mut facts = format!("{} \u{00d7} {} pixels", form.size.0, form.size.1);
-    if form.output == Output::Jpeg || !unedited_jpeg {
+    let (w, h) = match &form.lossless {
+        Some((_, Fit::Trim { columns, rows })) if form.lossless_now() => (form.size.0.saturating_sub(*columns), form.size.1.saturating_sub(*rows)),
+        _ => form.size,
+    };
+    let mut facts = format!("{w} \u{00d7} {h} pixels");
+    if form.lossless_now() {
+        facts.push_str(" \u{b7} no quality lost: the JPEG's blocks are moved, not encoded again");
+    } else if form.output == Output::Jpeg {
         facts.push_str(" \u{b7} the picture is encoded again");
     }
     body = body.push(text(facts).size(13).color(l.muted));

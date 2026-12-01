@@ -39,8 +39,8 @@ use actions::WallpaperFit;
 use zoom::Zoom;
 
 const APP_ID: &str = "org.fellowship.Westlight";
-/// Saving JPEGs without re-encoding (libturbojpeg) isn't built yet.
-const LOSSLESS_JPEG: bool = false;
+/// Saving JPEGs without re-encoding (libturbojpeg).
+const LOSSLESS_JPEG: bool = true;
 const TOOLBAR: f32 = 64.0;
 const STATUS: f32 = 60.0;
 /// The edit panel's width.
@@ -220,6 +220,22 @@ pub(crate) struct SaveForm {
     /// The name is taken and Save was pressed once: the next press replaces.
     pub(crate) confirm_replace: bool,
     pub(crate) size: (u32, u32),
+    /// For a JPEG with only turns and flips: the turn, and whether it fits
+    /// the blocks (spec, "Lossless JPEG rotate and flip").
+    pub(crate) lossless: Option<(turbojpeg::TransformOp, westlight_core::lossless::Fit)>,
+    /// Encode again instead of turning the blocks (the choice when a turn
+    /// would trim the edges, or by preference).
+    pub(crate) encode_again: bool,
+}
+
+impl SaveForm {
+    /// The save turns the JPEG's blocks rather than encoding it again.
+    pub(crate) fn lossless_now(&self) -> bool {
+        use westlight_core::lossless::Fit;
+        self.output == westlight_core::save::Output::Jpeg
+            && !self.encode_again
+            && matches!(self.lossless, Some((_, Fit::Perfect | Fit::Trim { .. })))
+    }
 }
 
 /// The Resize card's fields.
@@ -334,7 +350,8 @@ enum Message {
     /// An edit worked out: the picture, the source pixels, the edits, the result.
     Edited(PathBuf, Result<Arc<Worked>, String>),
     SaveOpen,
-    SaveRead(PathBuf, Option<westlight_core::metadata::Carried>, bool),
+    SaveRead(PathBuf, Option<westlight_core::metadata::Carried>, bool, Option<(turbojpeg::TransformOp, westlight_core::lossless::Fit)>),
+    SaveEncodeAgain(bool),
     SaveName(String),
     SaveFolder,
     SaveFolderChosen(Result<Option<PathBuf>, String>),
@@ -1153,9 +1170,18 @@ impl App {
                     transparent: false,
                     confirm_replace: false,
                     size,
+                    lossless: None,
+                    encode_again: false,
                 });
                 self.card = Some(Card::Save);
                 let pixels = self.editing.as_ref().filter(|e| e.path == entry.path).map(|e| e.result.clone());
+                // Turns and flips only (or nothing) on a JPEG: try the lossless way.
+                let ops: Option<Vec<Op>> = match self.editing.as_ref().filter(|e| e.path == entry.path) {
+                    Some(e) if e.history.ops().iter().all(|o| o.is_lossless()) => Some(e.history.ops().to_vec()),
+                    Some(_) => None,
+                    None => Some(Vec::new()),
+                };
+                let ops = ops.filter(|_| entry.format == westlight_core::Format::Jpeg);
                 let path = entry.path.clone();
                 let focus = iced::widget::operation::focus(panels::SAVE_NAME_ID);
                 let read = Task::perform(
@@ -1166,21 +1192,34 @@ impl App {
                                 Some(p) => westlight_core::save::has_transparency(&p),
                                 None => westlight_core::decode::source(&path).map(|(p, _)| westlight_core::save::has_transparency(&p)).unwrap_or(false),
                             };
-                            (path, carried, transparent)
+                            let lossless = ops.and_then(|ops| {
+                                use westlight_core::lossless;
+                                let bytes = std::fs::read(&path).ok()?;
+                                let op = lossless::plan(lossless::orientation_of(&bytes), &ops)?;
+                                Some((op, lossless::fit(&bytes, op)))
+                            });
+                            (path, carried, transparent, lossless)
                         })
                         .await
-                        .unwrap_or_else(|_| (PathBuf::new(), None, false))
+                        .unwrap_or_else(|_| (PathBuf::new(), None, false, None))
                     },
-                    |(path, carried, transparent)| Message::SaveRead(path, carried, transparent),
+                    |(path, carried, transparent, lossless)| Message::SaveRead(path, carried, transparent, lossless),
                 );
                 Task::batch([focus, read])
             }
-            Message::SaveRead(path, carried, transparent) => {
+            Message::SaveRead(path, carried, transparent, lossless) => {
                 if self.current().is_some_and(|e| e.path == path)
                     && let Some(form) = self.save.as_mut()
                 {
                     form.carried = carried;
                     form.transparent = transparent;
+                    form.lossless = lossless;
+                }
+                Task::none()
+            }
+            Message::SaveEncodeAgain(on) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.encode_again = on;
                 }
                 Task::none()
             }
@@ -1734,7 +1773,7 @@ impl App {
                 Card::Preferences => panels::preferences(&self.settings),
                 Card::Leave => panels::leave(&entry.name, self.changes()),
                 Card::Save => match &self.save {
-                    Some(form) => panels::save(form, entry.format == westlight_core::Format::Jpeg && self.edits() == 0),
+                    Some(form) => panels::save(form),
                     None => panels::leave(&entry.name, self.changes()),
                 },
                 Card::Resize => panels::resize(&self.resize, self.picture_pixels().unwrap_or((1, 1))),
@@ -2100,6 +2139,19 @@ fn save_copy(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<Pat
         }
     };
     let name = form.name.trim();
+    if form.lossless_now()
+        && let Some((op, fit)) = &form.lossless
+    {
+        let dest = form.folder.join(name);
+        if name.is_empty() || name.contains('/') || dest == path {
+            return Err("Type another name for the copy, so the original stays as it is.".into());
+        }
+        let original = std::fs::read(path).map_err(|e| format!("The original couldn't be read: {e}"))?;
+        let trim = matches!(fit, westlight_core::lossless::Fit::Trim { .. });
+        let bytes = westlight_core::lossless::save(&original, *op, trim, form.keep)?;
+        save::write_whole(&dest, &bytes, form.confirm_replace)?;
+        return Ok(dest);
+    }
     if name.is_empty() || name.contains('/') {
         return Err("Type a name for the copy (without \u{201c}/\u{201d}).".into());
     }

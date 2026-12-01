@@ -13,6 +13,7 @@ fellowship = ["dep:fellowship-theme", "dep:fellowship-ipc"]
 
 [dependencies]
 westlight-core = { path = "../westlight-core" }
+turbojpeg = "1.5"
 freedesktop-trash.workspace = true
 fellowship-ipc = { workspace = true, optional = true }
 fellowship-theme = { workspace = true, optional = true }
