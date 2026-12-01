@@ -39,6 +39,8 @@ fn body(name: &str) -> &'static str {
         "slideshow" => r#"<path d="M7 4l13 8-13 8Z"/>"#,
         "properties" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/>"#,
         "close" => r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
+        "recent" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
+        "preferences" => r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>"#,
         "filmstrip" => r#"<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M7 15v4M12 15v4M17 15v4"/>"#,
         _ => r#"<circle cx="12" cy="12" r="8"/>"#,
     }
@@ -81,11 +83,19 @@ pub fn panel(_: &Theme) -> container::Style {
     }
 }
 
-/// The picture's surroundings.
-pub fn canvas(fullscreen: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(if fullscreen { Color::BLACK } else { look().sunk })),
-        ..Default::default()
+/// The picture's surroundings: the theme's (black in fullscreen) unless
+/// Preferences chose a colour.
+pub fn canvas(fullscreen: bool, chosen: crate::settings::Background) -> impl Fn(&Theme) -> container::Style {
+    use crate::settings::Background as B;
+    move |_| {
+        let colour = match chosen {
+            B::Theme if fullscreen => Color::BLACK,
+            B::Theme => look().sunk,
+            B::Black => Color::BLACK,
+            B::Grey => Color::from_rgb8(0x5a, 0x5a, 0x5a),
+            B::White => Color::WHITE,
+        };
+        container::Style { background: Some(Background::Color(colour)), ..Default::default() }
     }
 }
 
@@ -197,7 +207,7 @@ mod tests {
         for name in [
             "folder", "previous", "next", "down", "minus", "plus", "edit", "fullscreen", "more", "rotate-left",
             "rotate-right", "flip", "crop", "resize", "light", "straighten", "erase", "annotate", "ask", "undo",
-            "redo", "copy", "wallpaper", "trash", "open-with", "slideshow", "properties", "close", "filmstrip",
+            "redo", "copy", "wallpaper", "trash", "open-with", "slideshow", "properties", "close", "filmstrip", "recent", "preferences",
         ] {
             assert_ne!(body(name), body("no such icon"), "{name} has no drawing");
         }

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use iced::widget::{button, column, container, image, row, scrollable, space, text};
+use iced::widget::{button, column, container, image, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use westlight_core::Entry;
 use westlight_core::details::{self, Details};
@@ -138,11 +138,27 @@ pub struct Facts<'a> {
     pub profile: Option<&'a str>,
 }
 
-pub fn properties<'a>(facts: Facts<'a>, details: Option<&'a Details>) -> Element<'a, Message> {
+/// What Properties can change: the name being typed, and the file's
+/// permission bits with whether they are the person's own to change.
+pub struct Editable<'a> {
+    pub name: &'a str,
+    pub perms: Option<(u32, bool)>,
+}
+
+pub const RENAME_ID: &str = "rename";
+
+pub fn properties<'a>(facts: Facts<'a>, details: Option<&'a Details>, edit: Editable<'a>) -> Element<'a, Message> {
     let l = look();
     let e = facts.entry;
+    let changed = edit.name.trim() != e.name && !edit.name.trim().is_empty();
+    let name = row![
+        text("Name").size(14).color(l.muted).width(110),
+        text_input("Name", edit.name).id(RENAME_ID).size(14).padding([4, 8]).on_input(Message::RenameText).on_submit(Message::Rename),
+        button(text("Rename").size(13)).padding([5, 10]).style(ui::outlined).on_press_maybe(changed.then_some(Message::Rename)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
     let mut rows: Vec<(&'static str, String)> = vec![
-        ("Name", e.name.clone()),
         ("Folder", e.path.parent().map(|p| p.display().to_string()).unwrap_or_default()),
         (
             "Type",
@@ -181,11 +197,81 @@ pub fn properties<'a>(facts: Facts<'a>, details: Option<&'a Details>) -> Element
             }
         }
     }
-    let mut body = column![].spacing(8);
+    let mut body = column![name].spacing(8);
     for (label, value) in rows {
         body = body.push(row![text(label).size(14).color(l.muted).width(110), text(value).size(14).width(Length::Fill)].spacing(12));
     }
-    card("Properties".into(), body.into(), 460.0)
+    if let Some((mode, mine)) = edit.perms {
+        body = body.push(text("Who may open or change it").size(14).color(l.muted));
+        for who in crate::fileops::Who::ALL {
+            let now = crate::fileops::access(mode, who);
+            let mut choices = row![text(who.words()).size(14).width(110)].spacing(6).align_y(Alignment::Center);
+            for to in crate::fileops::Access::ALL {
+                let style = if to == now { ui::gold } else { ui::quiet };
+                choices = choices.push(
+                    button(text(to.words()).size(13))
+                        .padding([4, 10])
+                        .style(style)
+                        .on_press_maybe((mine && to != now).then_some(Message::SetAccess(who, to))),
+                );
+            }
+            body = body.push(choices);
+        }
+        if !mine {
+            body = body.push(text("Only the file's owner can change these.").size(13).color(l.muted));
+        }
+    }
+    card("Properties".into(), body.into(), 500.0)
+}
+
+/// Recently opened pictures, newest first.
+pub fn recent<'a>(list: &'a [PathBuf]) -> Element<'a, Message> {
+    let l = look();
+    let body: Element<'a, Message> = if list.is_empty() {
+        text("Pictures you open appear here.").size(15).color(l.muted).into()
+    } else {
+        let mut items = column![].spacing(2);
+        for path in list {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let line = column![text(name).size(15), text(folder).size(12).color(l.muted)].spacing(2);
+            items = items.push(button(line).padding([6, 12]).width(Length::Fill).style(ui::quiet).on_press(Message::OpenRecent(path.clone())));
+        }
+        let clear = button(text("Clear the list").size(13)).padding([5, 10]).style(ui::quiet).on_press(Message::ClearRecent);
+        column![scrollable(items).height(Length::Shrink), clear].spacing(8).into()
+    };
+    card("Recently opened".into(), body, 420.0)
+}
+
+/// Preferences: Chris's picks from Ristretto's.
+pub fn preferences<'a>(s: &crate::settings::Settings) -> Element<'a, Message> {
+    let l = look();
+    let switch = |on: bool, words: &'static str, message: fn(bool) -> Message| {
+        toggler(on).label(words).text_size(14).on_toggle(message)
+    };
+    let mut colours = row![text("Background").size(14).width(150)].spacing(6).align_y(Alignment::Center);
+    for b in crate::settings::Background::ALL {
+        let style = if b == s.background { ui::gold } else { ui::quiet };
+        colours = colours.push(button(text(b.words()).size(13)).padding([4, 10]).style(style).on_press(Message::SetBackground(b)));
+    }
+    let slides = row![
+        text("Slideshow").size(14).width(150),
+        button(ui::icon("minus", 16.0, l.text)).padding(5).style(ui::quiet).on_press(Message::SlideTime(-1)),
+        text(format!("{} s each", s.slideshow)).size(14).width(90).align_x(Alignment::Center),
+        button(ui::icon("plus", 16.0, l.text)).padding(5).style(ui::quiet).on_press(Message::SlideTime(1)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let body = column![
+        switch(s.wrap, "Go round from the last picture to the first", Message::SetWrap),
+        switch(s.hide_pointer, "Hide the pointer in fullscreen when it stays still", Message::SetHidePointer),
+        switch(s.clock, "Show a clock in fullscreen", Message::SetClock),
+        switch(s.reverse_wheel, "Zoom the other way with Ctrl and the wheel", Message::SetReverseWheel),
+        colours,
+        slides,
+    ]
+    .spacing(12);
+    card("Preferences".into(), body.into(), 460.0)
 }
 
 /// "2,345,678"

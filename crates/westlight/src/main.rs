@@ -9,9 +9,11 @@
 //! set as the desktop's wallpaper.
 
 mod actions;
+mod fileops;
 mod look;
 mod opening;
 mod panels;
+mod settings;
 mod strider;
 mod ui;
 mod zoom;
@@ -132,12 +134,24 @@ struct App {
     filmstrip: bool,
     thumbs: HashMap<PathBuf, Thumb>,
     thumbnailer: freedesktop_thumbnails::Thumbnailer,
+    settings: settings::Settings,
+    /// The pointer is hidden in fullscreen after keeping still.
+    pointer_hidden: bool,
+    /// Bumped whenever the pointer moves, so an old hiding timer stops.
+    pointer_moved: u64,
+    /// The name being typed in Properties.
+    rename: String,
+    /// The shown file's permission bits and whether they're ours.
+    perms: Option<(u32, bool)>,
+    recent: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Card {
     OpenWith,
     Properties,
+    Recent,
+    Preferences,
 }
 
 /// A slideshow under way (spec, "Everyday viewer actions").
@@ -222,6 +236,21 @@ enum Message {
     Slideshow,
     /// F10: open or close the ⋮ menu from the keyboard.
     MenuKey,
+    HidePointer(u64),
+    ClockTick,
+    Recent,
+    OpenRecent(PathBuf),
+    ClearRecent,
+    Preferences,
+    SetWrap(bool),
+    SetHidePointer(bool),
+    SetClock(bool),
+    SetReverseWheel(bool),
+    SetBackground(settings::Background),
+    SlideTime(i32),
+    RenameText(String),
+    Rename,
+    SetAccess(fileops::Who, fileops::Access),
     NoticeTimeout(u64),
     SlideTick(u64),
     SlideHint(u64),
@@ -288,14 +317,26 @@ impl App {
             filmstrip: false,
             thumbs: HashMap::new(),
             thumbnailer,
+            settings: settings::Settings::load(),
+            pointer_hidden: false,
+            pointer_moved: 0,
+            rename: String::new(),
+            perms: None,
+            recent: Vec::new(),
         };
+        if let Some(entry) = app.list.get(index).filter(|_| !args.is_empty()) {
+            settings::remember(&entry.path);
+        }
         let load = app.show(index);
         (app, Task::batch([open.map(|_| Message::Opened), load, Task::run(thumbs_made, Message::Thumb)]))
     }
 
-    /// Start again on what the Open dialog chose.
+    /// Start again on what the Open dialog or the recent list chose.
     fn load(&mut self, opening: Opening) -> Task<Message> {
         let Opening { list, index, problem, source } = opening;
+        if let Some(entry) = list.get(index) {
+            settings::remember(&entry.path);
+        }
         self.list = list;
         self.source = source;
         self.problem = problem;
@@ -371,9 +412,12 @@ impl App {
 
     fn navigate(&mut self, message: Message) -> Task<Message> {
         let last = self.list.len().saturating_sub(1);
+        let wrap = self.settings.wrap && self.list.len() > 1;
         let to = match message {
             Message::Next if self.index < last => self.index + 1,
             Message::Previous if self.index > 0 => self.index - 1,
+            Message::Next if wrap => 0,
+            Message::Previous if wrap => last,
             Message::First if !self.list.is_empty() => 0,
             Message::Last if !self.list.is_empty() => last,
             _ => return Task::none(),
@@ -489,9 +533,34 @@ impl App {
         self.centre = zoom::visible(picture, self.canvas(), scale, moved).2;
     }
 
+    /// Change a preference and keep it.
+    fn change(&mut self, edit: impl FnOnce(&mut settings::Settings)) -> Task<Message> {
+        edit(&mut self.settings);
+        if let Err(why) = self.settings.save() {
+            self.notice = Some(Notice::bad(why));
+        }
+        Task::none()
+    }
+
+    /// Hide the pointer in fullscreen after two seconds of keeping still.
+    fn pointer_timer(&self) -> Task<Message> {
+        if !self.fullscreen || !self.settings.hide_pointer {
+            return Task::none();
+        }
+        let moved = self.pointer_moved;
+        Task::perform(tokio::time::sleep(Duration::from_secs(2)), move |_| Message::HidePointer(moved))
+    }
+
     fn set_fullscreen(&mut self, on: bool) -> Task<Message> {
         let Some(id) = self.window else { return Task::none() };
         self.fullscreen = on;
+        self.pointer_hidden = false;
+        self.pointer_moved += 1;
+        let hide = self.pointer_timer();
+        Task::batch([hide, Self::window_mode(id, on)])
+    }
+
+    fn window_mode(id: window::Id, on: bool) -> Task<Message> {
         window::set_mode(id, if on { window::Mode::Fullscreen } else { window::Mode::Windowed })
     }
 
@@ -540,6 +609,8 @@ impl App {
                     if let Some(show) = self.slideshow.as_mut() {
                         show.seconds = SLIDE_SECONDS[at];
                     }
+                    self.settings.slideshow = SLIDE_SECONDS[at];
+                    let _ = self.settings.save();
                     let timer = self.slide_timer(self.slide_seconds());
                     return Task::batch([timer, self.slide_hint()]);
                 }
@@ -699,7 +770,19 @@ impl App {
                 {
                     self.pan(at.x - last.x, at.y - last.y);
                 }
+                let moved = self.last_pointer != Some(at);
                 self.last_pointer = Some(at);
+                if !moved {
+                    return Task::none();
+                }
+                self.pointer_hidden = false;
+                self.pointer_moved += 1;
+                self.pointer_timer()
+            }
+            Message::HidePointer(moved) => {
+                if moved == self.pointer_moved && self.fullscreen && self.settings.hide_pointer {
+                    self.pointer_hidden = true;
+                }
                 Task::none()
             }
             Message::Scrolled(delta) => {
@@ -708,7 +791,8 @@ impl App {
                     mouse::ScrollDelta::Pixels { x, y } => (x, y),
                 };
                 if self.ctrl {
-                    return self.update(if y > 0.0 { Message::ZoomIn } else { Message::ZoomOut });
+                    let up = (y > 0.0) != self.settings.reverse_wheel;
+                    return self.update(if up { Message::ZoomIn } else { Message::ZoomOut });
                 }
                 match self.zoom {
                     // As in Ristretto: the wheel goes through the pictures.
@@ -856,12 +940,78 @@ impl App {
             }
             Message::Properties => {
                 self.menu = false;
-                if self.current().is_none() {
-                    return Task::none();
-                }
+                let Some(path) = self.current().map(|e| e.path.clone()) else { return Task::none() };
                 self.card = Some(Card::Properties);
-                self.read_details()
+                self.rename = self.current().map(|e| e.name.clone()).unwrap_or_default();
+                self.perms = fileops::read(&path);
+                Task::batch([self.read_details(), iced::widget::operation::focus(panels::RENAME_ID)])
             }
+            Message::RenameText(text) => {
+                self.rename = text;
+                Task::none()
+            }
+            Message::Rename => {
+                let Some(entry) = self.current().cloned() else { return Task::none() };
+                match fileops::rename(&entry.path, &self.rename) {
+                    Ok(to) if to == entry.path => {}
+                    Ok(to) => {
+                        let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if let Some(cached) = self.cache.remove(&entry.path) {
+                            self.cache.insert(to.clone(), cached);
+                        }
+                        if let Some(e) = self.list.get_mut(self.index) {
+                            e.path = to.clone();
+                            e.name = name.clone();
+                        }
+                        if let Some((p, _)) = self.details.as_mut() {
+                            *p = to;
+                        }
+                        self.rename = name.clone();
+                        self.notice = Some(Notice::good(format!("Renamed to \u{201c}{name}\u{201d}.")));
+                    }
+                    Err(why) => self.notice = Some(Notice::bad(why)),
+                }
+                Task::none()
+            }
+            Message::SetAccess(who, to) => {
+                let Some(path) = self.current().map(|e| e.path.clone()) else { return Task::none() };
+                match fileops::set_access(&path, who, to) {
+                    Ok(mode) => self.perms = Some((mode, true)),
+                    Err(why) => self.notice = Some(Notice::bad(why)),
+                }
+                Task::none()
+            }
+            Message::Recent => {
+                self.menu = false;
+                self.recent = settings::recent();
+                self.card = Some(Card::Recent);
+                Task::none()
+            }
+            Message::OpenRecent(path) => {
+                self.card = None;
+                self.load(opening::open(&[path]))
+            }
+            Message::ClearRecent => {
+                settings::forget_recent();
+                self.recent.clear();
+                Task::none()
+            }
+            Message::Preferences => {
+                self.menu = false;
+                self.card = Some(Card::Preferences);
+                Task::none()
+            }
+            Message::SetWrap(on) => self.change(|s| s.wrap = on),
+            Message::SetHidePointer(on) => self.change(|s| s.hide_pointer = on),
+            Message::SetClock(on) => self.change(|s| s.clock = on),
+            Message::SetReverseWheel(on) => self.change(|s| s.reverse_wheel = on),
+            Message::SetBackground(b) => self.change(|s| s.background = b),
+            Message::SlideTime(step) => {
+                let at = SLIDE_SECONDS.iter().position(|s| *s >= self.settings.slideshow).unwrap_or(2) as i32;
+                let at = (at + step).clamp(0, SLIDE_SECONDS.len() as i32 - 1) as usize;
+                self.change(|s| s.slideshow = SLIDE_SECONDS[at])
+            }
+            Message::ClockTick => Task::none(),
             Message::DetailsRead(path, details) => {
                 if self.current().is_some_and(|e| e.path == path) {
                     self.details = Some((path, details));
@@ -905,7 +1055,7 @@ impl App {
                 if self.list.is_empty() {
                     return Task::none();
                 }
-                self.slideshow = Some(Slideshow { seconds: 5, paused: false, generation: 0, hint: true });
+                self.slideshow = Some(Slideshow { seconds: self.settings.slideshow, paused: false, generation: 0, hint: true });
                 self.card = None;
                 self.notice = None;
                 let full = self.set_fullscreen(true);
@@ -1020,7 +1170,12 @@ impl App {
         if let Some(picked) = self.choosing_fit {
             layers = layers.push(view_fit_choice(picked));
         }
-        if let (Some(card), Some(entry)) = (self.card, self.current()) {
+        if let Some(card @ (Card::Recent | Card::Preferences)) = self.card {
+            layers = layers.push(match card {
+                Card::Recent => panels::recent(&self.recent),
+                _ => panels::preferences(&self.settings),
+            });
+        } else if let (Some(card), Some(entry)) = (self.card, self.current()) {
             layers = layers.push(match card {
                 Card::OpenWith => panels::open_with(&entry.name, self.apps.as_ref()),
                 Card::Properties => {
@@ -1035,9 +1190,16 @@ impl App {
                         profile: ready.and_then(|l| l.profile.as_deref()),
                     };
                     let details = self.details.as_ref().filter(|(p, _)| *p == entry.path).map(|(_, d)| d);
-                    panels::properties(facts, details)
+                    panels::properties(facts, details, panels::Editable { name: &self.rename, perms: self.perms })
                 }
+                Card::Recent => panels::recent(&self.recent),
+                Card::Preferences => panels::preferences(&self.settings),
             });
+        }
+        if self.fullscreen && self.settings.clock {
+            let now = chrono::Local::now().format("%H:%M").to_string();
+            let clock = container(text(now).size(28).color(Color::WHITE)).padding([6, 14]).style(ui::card);
+            layers = layers.push(container(clock).padding(24).width(Length::Fill).align_x(Alignment::End));
         }
         if let Some(show) = self.slideshow.filter(|s| s.hint || s.paused) {
             layers = layers.push(view_slide_hint(show, self.index, self.list.len()));
@@ -1148,6 +1310,7 @@ impl App {
         let has_entry = self.current().is_some();
         vec![
             ("folder", "Open\u{2026}", "Ctrl+O", Some(Message::OpenDialog)),
+            ("recent", "Recently Opened\u{2026}", "", Some(Message::Recent)),
             ("copy", "Copy", "Ctrl+C", has_picture.then_some(Message::Copy)),
             ("wallpaper", "Set as Wallpaper\u{2026}", "", (has_picture && actions::CAN_SET_WALLPAPER).then_some(Message::ChooseFit)),
             ("trash", "Move to Trash", "Delete", has_entry.then_some(Message::Trash)),
@@ -1160,6 +1323,7 @@ impl App {
                 has_entry.then_some(Message::ToggleFilmstrip),
             ),
             ("properties", "Properties", "Alt+Enter", has_entry.then_some(Message::Properties)),
+            ("preferences", "Preferences", "", Some(Message::Preferences)),
         ]
     }
 
@@ -1228,14 +1392,16 @@ impl App {
             }
         };
         let margin = if self.fullscreen { 0.0 } else { MARGIN };
-        let area = container(body).padding(margin).width(Length::Fill).height(Length::Fill).style(ui::canvas(self.fullscreen));
+        let area = container(body).padding(margin).width(Length::Fill).height(Length::Fill).style(ui::canvas(self.fullscreen, self.settings.background));
         mouse_area(area)
             .on_press(Message::Press)
             .on_release(Message::Release)
             .on_move(Message::Moved)
             .on_scroll(Message::Scrolled)
             .on_double_click(Message::ToggleFullscreen)
-            .interaction(if matches!(self.zoom, Zoom::Scale(_)) {
+            .interaction(if self.pointer_hidden {
+                mouse::Interaction::Hidden
+            } else if matches!(self.zoom, Zoom::Scale(_)) {
                 if self.dragging { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab }
             } else {
                 mouse::Interaction::default()
@@ -1295,9 +1461,15 @@ impl App {
         } else {
             iced::time::every(Duration::from_secs(2)).map(|_| Message::CheckFolder)
         };
+        let clock = if self.fullscreen && self.settings.clock {
+            iced::time::every(Duration::from_secs(15)).map(|_| Message::ClockTick)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             keys,
             watch,
+            clock,
             window::resize_events().map(|(_, size)| Message::Resized(size)),
             window::close_events().map(|_| Message::Closed),
         ])
