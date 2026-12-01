@@ -6,6 +6,7 @@
 pub mod decode;
 pub mod details;
 pub mod edit;
+pub mod lossless;
 pub mod metadata;
 pub mod save;
 pub mod format;

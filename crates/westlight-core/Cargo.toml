@@ -11,6 +11,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 resvg = "0.45"
 kamadak-exif = "0.6"
 moxcms = "0.8"
+# Lossless JPEG rotate and flip (Chris, 2026-11-30), built from the
+# libjpeg-turbo source bundled with the crate (needs cmake and nasm to
+# build). The crate wants libturbojpeg 3.0 or newer; Debian trixie has
+# 2.1.5, so the system library can't be used there yet.
+turbojpeg = "1.5"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }

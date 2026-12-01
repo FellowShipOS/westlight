@@ -81,6 +81,11 @@ pub fn read(path: &Path) -> Option<Exif> {
     exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()
 }
 
+/// EXIF from a file's bytes.
+pub fn read_bytes(bytes: &[u8]) -> Option<Exif> {
+    exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).ok()
+}
+
 pub fn carried(exif: &Exif) -> Carried {
     let details = exif.fields().filter(|f| !is_location(f) && !is_derived(f) && !is_maker_note(f)).count();
     let maker_notes = exif.fields().any(is_maker_note);
