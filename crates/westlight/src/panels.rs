@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use iced::widget::{button, column, container, image, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{button, column, container, image, row, scrollable, slider, space, text, text_input, toggler};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use westlight_core::Entry;
 use westlight_core::details::{self, Details};
@@ -297,8 +297,9 @@ pub fn leave<'a>(name: &str, changes: usize) -> Element<'a, Message> {
     let l = look();
     let what = if changes == 1 { "1 change".to_string() } else { format!("{changes} changes") };
     let body = column![
-        text(format!("\u{201c}{name}\u{201d} has {what} that aren't saved. Saving comes in a later version, so leaving loses them.")).size(14),
+        text(format!("\u{201c}{name}\u{201d} has {what} that aren't saved. Leaving without saving a copy loses them; the original is as it was.")).size(14),
         row![
+            button(text("Save a copy\u{2026}").size(14)).padding([8, 14]).style(ui::gold).on_press(Message::SaveFromLeave),
             space::horizontal(),
             button(text("Keep editing (Esc)").size(14)).padding([8, 14]).style(ui::quiet).on_press(Message::Escape),
             button(text("Discard changes (D)").size(14)).padding([8, 14]).style(ui::outlined).on_press(Message::Discard),
@@ -349,6 +350,94 @@ pub fn resize<'a>(form: &crate::ResizeFormView, now: (u32, u32)) -> Element<'a, 
     ]
     .spacing(12);
     card("Resize".into(), body.into(), 420.0)
+}
+
+pub const SAVE_NAME_ID: &str = "save-name";
+
+/// Save copy (spec, "Save"): name, folder, type, quality, what details
+/// the copy keeps, and what becomes of transparency.
+pub fn save<'a>(form: &'a crate::SaveForm, unedited_jpeg: bool) -> Element<'a, Message> {
+    use westlight_core::save::Output;
+    let l = look();
+    let label = |words: &'static str| text(words).size(14).color(l.muted).width(110);
+    let mut types = row![label("Type")].spacing(6).align_y(Alignment::Center);
+    for o in Output::ALL {
+        let style = if o == form.output { ui::gold } else { ui::quiet };
+        types = types.push(button(text(o.label()).size(13)).padding([4, 12]).style(style).on_press(Message::SaveOutput(o)));
+    }
+    let mut body = column![
+        row![label("Name"), text_input("Name", &form.name).id(SAVE_NAME_ID).size(14).padding([5, 8]).on_input(Message::SaveName).on_submit(Message::SaveApply)]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        row![
+            label("Folder"),
+            text(form.folder.display().to_string()).size(14).width(Length::Fill),
+            button(text("Change\u{2026}").size(13)).padding([4, 10]).style(ui::quiet).on_press(Message::SaveFolder),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+        types,
+    ]
+    .spacing(10);
+    if form.output.has_quality() {
+        body = body.push(
+            row![
+                label("Quality"),
+                slider(40..=100u8, form.quality, Message::SaveQuality).width(Length::Fill),
+                text(format!("{}", form.quality)).size(14).width(34),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
+    if form.transparent && !form.output.keeps_transparency() {
+        let mut under = row![label("See-through")].spacing(6).align_y(Alignment::Center);
+        for (words, bg) in [("White behind", [255, 255, 255]), ("Black behind", [0, 0, 0])] {
+            let style = if form.background == bg { ui::gold } else { ui::quiet };
+            under = under.push(button(text(words).size(13)).padding([4, 10]).style(style).on_press(Message::SaveBackground(bg)));
+        }
+        body = body.push(under);
+        body = body.push(text("JPEG can't keep see-through parts: they are filled with the colour chosen.").size(13).color(l.warning));
+    }
+    match &form.carried {
+        None => body = body.push(text("Reading the photo details\u{2026}").size(13).color(l.muted)),
+        Some(c) => {
+            if c.details > 0 {
+                body = body.push(toggler(form.keep.details).label("Keep the photo details (camera, date, exposure)").text_size(14).on_toggle(Message::SaveKeepDetails));
+            }
+            if let Some(at) = c.location {
+                body = body.push(
+                    toggler(form.keep.location)
+                        .label(format!("Keep the location ({})", westlight_core::details::location_text(at)))
+                        .text_size(14)
+                        .on_toggle(Message::SaveKeepLocation),
+                );
+            }
+            if c.maker_notes && form.keep.details {
+                body = body.push(text("The camera's own notes (maker notes) aren't kept.").size(13).color(l.muted));
+            }
+            if c.details == 0 && c.location.is_none() {
+                body = body.push(text("This picture has no photo details to keep.").size(13).color(l.muted));
+            }
+        }
+    }
+    let mut facts = format!("{} \u{00d7} {} pixels", form.size.0, form.size.1);
+    if form.output == Output::Jpeg || !unedited_jpeg {
+        facts.push_str(" \u{b7} the picture is encoded again");
+    }
+    body = body.push(text(facts).size(13).color(l.muted));
+    if form.confirm_replace {
+        body = body.push(text(format!("\u{201c}{}\u{201d} is already there. Save again to replace it.", form.name.trim())).size(13).color(l.warning));
+    }
+    body = body.push(
+        row![
+            space::horizontal(),
+            button(text("Cancel").size(14)).padding([8, 14]).style(ui::quiet).on_press(Message::Escape),
+            button(text(if form.confirm_replace { "Replace" } else { "Save" }).size(14)).padding([8, 14]).style(ui::gold).on_press(Message::SaveApply),
+        ]
+        .spacing(10),
+    );
+    card("Save a copy".into(), body.into(), 520.0)
 }
 
 #[cfg(test)]

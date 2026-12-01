@@ -39,6 +39,8 @@ use actions::WallpaperFit;
 use zoom::Zoom;
 
 const APP_ID: &str = "org.fellowship.Westlight";
+/// Saving JPEGs without re-encoding (libturbojpeg) isn't built yet.
+const LOSSLESS_JPEG: bool = false;
 const TOOLBAR: f32 = 64.0;
 const STATUS: f32 = 60.0;
 /// The edit panel's width.
@@ -154,6 +156,7 @@ struct App {
     /// dealt with.
     waiting: Option<Box<Message>>,
     resize: ResizeForm,
+    save: Option<SaveForm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,15 +168,58 @@ enum Card {
     /// Leaving a picture with changes: what to do with them.
     Leave,
     Resize,
+    Save,
 }
 
 /// The picture being edited: its upright full-size pixels as opened, the
 /// edits, and the pixels after them (spec, "Local editing requirements").
 struct Editing {
     path: PathBuf,
+    /// The pixels as stored, in the picture's own colours.
     source: Arc<Picture>,
+    /// The picture's colour profile, kept for saving.
+    icc: Option<Arc<Vec<u8>>>,
     history: History,
     result: Arc<Picture>,
+    /// How many of the changes went into the last saved copy; changes past
+    /// it are the unsaved ones.
+    saved: Option<usize>,
+}
+
+/// An edit worked out off the window's thread: the editing state, and the
+/// result converted for the screen.
+#[derive(Debug, Clone)]
+pub(crate) struct Worked {
+    source: Arc<Picture>,
+    icc: Option<Arc<Vec<u8>>>,
+    history: History,
+    result: Arc<Picture>,
+    screen: image::Handle,
+}
+
+impl Worked {
+    fn new(source: Arc<Picture>, icc: Option<Arc<Vec<u8>>>, history: History, result: Arc<Picture>) -> Self {
+        let shown = westlight_core::decode::to_screen(&result, icc.as_deref().map(|v| v.as_slice()));
+        let screen = image::Handle::from_rgba(shown.width, shown.height, shown.rgba);
+        Worked { source, icc, history, result, screen }
+    }
+}
+
+/// The Save copy card's fields (spec, "Save").
+#[derive(Debug, Clone)]
+pub(crate) struct SaveForm {
+    pub(crate) name: String,
+    pub(crate) folder: PathBuf,
+    pub(crate) output: westlight_core::save::Output,
+    pub(crate) quality: u8,
+    pub(crate) keep: westlight_core::metadata::Keep,
+    pub(crate) background: [u8; 3],
+    /// What the picture carries, once read.
+    pub(crate) carried: Option<westlight_core::metadata::Carried>,
+    pub(crate) transparent: bool,
+    /// The name is taken and Save was pressed once: the next press replaces.
+    pub(crate) confirm_replace: bool,
+    pub(crate) size: (u32, u32),
 }
 
 /// The Resize card's fields.
@@ -286,7 +332,20 @@ enum Message {
     /// Make an edit to the picture shown.
     Edit(Op),
     /// An edit worked out: the picture, the source pixels, the edits, the result.
-    Edited(PathBuf, Result<(Arc<Picture>, History, Arc<Picture>), String>),
+    Edited(PathBuf, Result<Arc<Worked>, String>),
+    SaveOpen,
+    SaveRead(PathBuf, Option<westlight_core::metadata::Carried>, bool),
+    SaveName(String),
+    SaveFolder,
+    SaveFolderChosen(Result<Option<PathBuf>, String>),
+    SaveOutput(westlight_core::save::Output),
+    SaveQuality(u8),
+    SaveKeepDetails(bool),
+    SaveKeepLocation(bool),
+    SaveBackground([u8; 3]),
+    SaveApply,
+    SaveFromLeave,
+    Saved(PathBuf, Result<PathBuf, String>),
     Redo,
     /// Leave the picture and lose its changes (from the Leave card).
     Discard,
@@ -380,6 +439,7 @@ impl App {
             queued: std::collections::VecDeque::new(),
             waiting: None,
             resize: ResizeForm { width: String::new(), height: String::new(), linked: true },
+            save: None,
         };
         if let Some(entry) = app.list.get(index).filter(|_| !args.is_empty()) {
             settings::remember(&entry.path);
@@ -597,6 +657,14 @@ impl App {
     /// How many edits the picture shown has.
     fn changes(&self) -> usize {
         match (&self.editing, self.current()) {
+            (Some(e), Some(entry)) if e.path == entry.path && e.saved != Some(e.history.changes()) => e.history.changes(),
+            _ => 0,
+        }
+    }
+
+    /// Edits made, saved or not.
+    fn edits(&self) -> usize {
+        match (&self.editing, self.current()) {
             (Some(e), Some(entry)) if e.path == entry.path => e.history.changes(),
             _ => 0,
         }
@@ -635,21 +703,26 @@ impl App {
             return Task::none();
         }
         self.working = true;
-        let started = self.editing.as_ref().filter(|e| e.path == path).map(|e| (e.source.clone(), e.history.clone(), e.result.clone()));
+        let started = self
+            .editing
+            .as_ref()
+            .filter(|e| e.path == path)
+            .map(|e| (e.source.clone(), e.icc.clone(), e.history.clone(), e.result.clone()));
         let job_path = path.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let (source, mut history, now) = match started {
+                    let (source, icc, mut history, now) = match started {
                         Some(found) => found,
                         None => {
-                            let source = Arc::new(first_frame(&job_path)?);
-                            (source.clone(), History::default(), source)
+                            let (source, icc) = first_frame(&job_path)?;
+                            let source = Arc::new(source);
+                            (source.clone(), icc.map(Arc::new), History::default(), source)
                         }
                     };
                     history.push(op);
                     let result = Arc::new(westlight_core::edit::apply_one(&now, op));
-                    Ok((source, history, result))
+                    Ok(Arc::new(Worked::new(source, icc, history, result)))
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -682,12 +755,12 @@ impl App {
     fn rebuild(&mut self, history: History) -> Task<Message> {
         let Some(e) = self.editing.as_ref() else { return Task::none() };
         self.working = true;
-        let (path, source) = (e.path.clone(), e.source.clone());
+        let (path, source, icc) = (e.path.clone(), e.source.clone(), e.icc.clone());
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let result = Arc::new(westlight_core::edit::apply(&source, history.ops()));
-                    Ok((source, history, result))
+                    Ok(Arc::new(Worked::new(source, icc, history, result)))
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -697,12 +770,13 @@ impl App {
     }
 
     /// Show edited pixels in place of the picture as opened.
-    fn show_result(&mut self, result: &Picture) {
+    fn show_result(&mut self, worked: &Worked) {
+        let result = &worked.result;
         let (note, turned, profile) = match &self.shown {
             Shown::Ready(l) => (l.note.clone(), l.turned, l.profile.clone()),
             _ => (None, false, None),
         };
-        let handle = image::Handle::from_rgba(result.width, result.height, result.rgba.clone());
+        let handle = worked.screen.clone();
         self.shown = Shown::Ready(Arc::new(Loaded {
             width: result.width,
             height: result.height,
@@ -1007,7 +1081,7 @@ impl App {
                 self.menu = false;
                 self.trash()
             }
-            Message::Edit(_) | Message::Redo if self.working => {
+            Message::Edit(_) | Message::Redo | Message::SaveApply if self.working => {
                 self.queued.push_back(message);
                 Task::none()
             }
@@ -1022,9 +1096,12 @@ impl App {
             Message::Edited(path, outcome) => {
                 self.working = false;
                 match outcome {
-                    Ok((source, history, result)) if self.current().is_some_and(|e| e.path == path) => {
-                        self.show_result(&result);
-                        self.editing = Some(Editing { path, source, history, result });
+                    Ok(worked) if self.current().is_some_and(|e| e.path == path) => {
+                        self.show_result(&worked);
+                        let saved = self.editing.as_ref().filter(|e| e.path == path).and_then(|e| e.saved);
+                        let w = Arc::unwrap_or_clone(worked);
+                        self.editing =
+                            Some(Editing { path, source: w.source, icc: w.icc, history: w.history, result: w.result, saved });
                     }
                     Ok(_) => self.queued.clear(),
                     Err(why) => {
@@ -1039,6 +1116,11 @@ impl App {
                 }
             }
             Message::Discard if self.card != Some(Card::Leave) => Task::none(),
+            Message::SaveFromLeave => {
+                self.waiting = None;
+                self.card = None;
+                self.step(Message::SaveOpen)
+            }
             Message::Discard => {
                 self.card = None;
                 self.editing = None;
@@ -1054,6 +1136,151 @@ impl App {
                 }
             }
             Message::CloseRequested => iced::exit(),
+            Message::SaveOpen => {
+                let Some(entry) = self.current().cloned() else { return Task::none() };
+                let Some(size) = self.picture_pixels() else { return Task::none() };
+                let output = westlight_core::save::Output::for_format(entry.format);
+                let folder = entry.path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let name = westlight_core::save::copy_name(&entry.path, output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.save = Some(SaveForm {
+                    name,
+                    folder,
+                    output,
+                    quality: 90,
+                    keep: westlight_core::metadata::Keep::default(),
+                    background: [255, 255, 255],
+                    carried: None,
+                    transparent: false,
+                    confirm_replace: false,
+                    size,
+                });
+                self.card = Some(Card::Save);
+                let pixels = self.editing.as_ref().filter(|e| e.path == entry.path).map(|e| e.result.clone());
+                let path = entry.path.clone();
+                let focus = iced::widget::operation::focus(panels::SAVE_NAME_ID);
+                let read = Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let carried = westlight_core::metadata::read(&path).map(|e| westlight_core::metadata::carried(&e));
+                            let transparent = match pixels {
+                                Some(p) => westlight_core::save::has_transparency(&p),
+                                None => westlight_core::decode::source(&path).map(|(p, _)| westlight_core::save::has_transparency(&p)).unwrap_or(false),
+                            };
+                            (path, carried, transparent)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (PathBuf::new(), None, false))
+                    },
+                    |(path, carried, transparent)| Message::SaveRead(path, carried, transparent),
+                );
+                Task::batch([focus, read])
+            }
+            Message::SaveRead(path, carried, transparent) => {
+                if self.current().is_some_and(|e| e.path == path)
+                    && let Some(form) = self.save.as_mut()
+                {
+                    form.carried = carried;
+                    form.transparent = transparent;
+                }
+                Task::none()
+            }
+            Message::SaveName(name) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.name = name;
+                    form.confirm_replace = false;
+                }
+                Task::none()
+            }
+            Message::SaveFolder => {
+                let start = self.save.as_ref().map(|f| f.folder.clone());
+                Task::perform(choose_folder(start), Message::SaveFolderChosen)
+            }
+            Message::SaveFolderChosen(Ok(Some(dir))) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.folder = dir;
+                    form.confirm_replace = false;
+                }
+                Task::none()
+            }
+            Message::SaveFolderChosen(Ok(None)) => Task::none(),
+            Message::SaveFolderChosen(Err(why)) => {
+                self.notice = Some(Notice::bad(why));
+                Task::none()
+            }
+            Message::SaveOutput(output) => {
+                if let Some(form) = self.save.as_mut() {
+                    // The name's ending follows the type.
+                    let stem = Path::new(&form.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    form.name = format!("{stem}.{}", output.extension());
+                    form.output = output;
+                    form.confirm_replace = false;
+                }
+                Task::none()
+            }
+            Message::SaveQuality(q) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.quality = q;
+                }
+                Task::none()
+            }
+            Message::SaveKeepDetails(on) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.keep.details = on;
+                }
+                Task::none()
+            }
+            Message::SaveKeepLocation(on) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.keep.location = on;
+                }
+                Task::none()
+            }
+            Message::SaveBackground(bg) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.background = bg;
+                }
+                Task::none()
+            }
+            Message::SaveApply => {
+                let (Some(entry), Some(form)) = (self.current().cloned(), self.save.clone()) else { return Task::none() };
+                let dest = form.folder.join(form.name.trim());
+                if !form.confirm_replace && dest.symlink_metadata().is_ok() && dest != entry.path {
+                    // Replacing a file needs a second, deliberate press.
+                    if let Some(f) = self.save.as_mut() {
+                        f.confirm_replace = true;
+                    }
+                    return Task::none();
+                }
+                let edited = self.editing.as_ref().filter(|e| e.path == entry.path).map(|e| (e.result.clone(), e.icc.clone()));
+                let path = entry.path.clone();
+                self.working = true;
+                Task::perform(
+                    async move {
+                        let job = path.clone();
+                        let out = tokio::task::spawn_blocking(move || save_copy(&job, edited, &form)).await.map_err(|e| e.to_string());
+                        (path, out.and_then(|r| r))
+                    },
+                    |(path, out)| Message::Saved(path, out),
+                )
+            }
+            Message::Saved(path, outcome) => {
+                self.working = false;
+                match outcome {
+                    Ok(dest) => {
+                        self.card = None;
+                        if let Some(e) = self.editing.as_mut().filter(|e| e.path == path) {
+                            e.saved = Some(e.history.changes());
+                        }
+                        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.notice = Some(Notice::good(format!("Saved \u{201c}{name}\u{201d}; the original is as it was.")));
+                    }
+                    Err(why) => self.notice = Some(Notice::bad(why)),
+                }
+                match self.queued.pop_front() {
+                    Some(next) => self.step(next),
+                    None => Task::none(),
+                }
+            }
             Message::ResizeOpen => {
                 let Some((w, h)) = self.picture_pixels() else { return Task::none() };
                 if let Some(why) = self.not_editable() {
@@ -1506,6 +1733,10 @@ impl App {
                 Card::Recent => panels::recent(&self.recent),
                 Card::Preferences => panels::preferences(&self.settings),
                 Card::Leave => panels::leave(&entry.name, self.changes()),
+                Card::Save => match &self.save {
+                    Some(form) => panels::save(form, entry.format == westlight_core::Format::Jpeg && self.edits() == 0),
+                    None => panels::leave(&entry.name, self.changes()),
+                },
                 Card::Resize => panels::resize(&self.resize, self.picture_pixels().unwrap_or((1, 1))),
             });
         }
@@ -1758,8 +1989,12 @@ impl App {
         }
         let facts = iced::widget::Row::from_vec(facts).spacing(28).align_y(Alignment::Center);
         let has_picture = matches!(self.shown, Shown::Ready(_));
-        let n = self.changes();
-        let lossless = n > 0
+        let n = self.edits();
+        let unsaved = self.changes();
+        // "Lossless" waits for the libturbojpeg path: until then saving
+        // encodes a JPEG again, and saying otherwise would mislead.
+        let lossless = LOSSLESS_JPEG
+            && n > 0
             && self.current().is_some_and(|e| e.format == westlight_core::Format::Jpeg)
             && self.editing.as_ref().is_some_and(|e| e.history.lossless_only());
         let changes = match n {
@@ -1769,9 +2004,10 @@ impl App {
             n => format!("{n} changes"),
         };
         let changes = if lossless { format!("{changes} \u{b7} lossless") } else { changes };
+        let changes = if n > 0 && unsaved == 0 { format!("{} \u{b7} saved", changes.split(" \u{b7} ").next().unwrap_or_default()) } else { changes };
         let changes = text(changes).size(16);
         let save = button(text("Save copy").size(16)).padding([8, 16]).style(ui::outlined).on_press_maybe(
-            has_picture.then_some(Message::NotYet("Saving a copy")),
+            (has_picture && !self.working).then_some(Message::SaveOpen),
         );
         let more = button(ui::icon("down", 18.0, if has_picture { l.accent } else { ui::disabled(l.accent) }))
             .padding([9, 10])
@@ -1845,11 +2081,44 @@ fn view_fit_choice<'a>(picked: usize) -> Element<'a, Message> {
 }
 
 /// The upright full-size pixels of a still picture, for editing.
-fn first_frame(path: &Path) -> Result<Picture, String> {
-    match westlight_core::decode(path)?.decoded {
-        Decoded::Still(p) => Ok(p),
-        Decoded::Animated(_) => Err("Animated pictures can be viewed but not edited.".into()),
+fn first_frame(path: &Path) -> Result<(Picture, Option<Vec<u8>>), String> {
+    westlight_core::decode::source(path)
+}
+
+/// Save a copy (or a converted one): the picture after its edits, or as
+/// opened, with the details and profile asked for, written whole.
+/// Edited pixels and their colour profile.
+type Edited = (Arc<Picture>, Option<Arc<Vec<u8>>>);
+
+fn save_copy(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<PathBuf, String> {
+    use westlight_core::{metadata, save};
+    let (picture, icc) = match edited {
+        Some((p, icc)) => (p, icc.map(|v| (*v).clone())),
+        None => {
+            let (p, icc) = westlight_core::decode::source(path)?;
+            (Arc::new(p), icc)
+        }
+    };
+    let name = form.name.trim();
+    if name.is_empty() || name.contains('/') {
+        return Err("Type a name for the copy (without \u{201c}/\u{201d}).".into());
     }
+    let dest = form.folder.join(name);
+    if dest == path {
+        return Err("That is the original's name: choose another, so the original stays as it is.".into());
+    }
+    let exif = metadata::read(path);
+    let req = save::Request {
+        picture: &picture,
+        output: form.output,
+        quality: form.quality,
+        exif: metadata::rewrite(exif.as_ref(), form.keep, (picture.width, picture.height)),
+        icc,
+        background: form.background,
+    };
+    let bytes = save::encode(&req)?;
+    save::write_whole(&dest, &bytes, form.confirm_replace)?;
+    Ok(dest)
 }
 
 /// Whether a message would move off the picture shown, or close the app.
@@ -1896,6 +2165,27 @@ fn view_slide_hint<'a>(show: Slideshow, index: usize, count: usize) -> Element<'
     );
     let chip = container(text(words).size(14)).padding([8, 14]).style(ui::card);
     container(chip).padding(24).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::End).into()
+}
+
+/// Choose the folder a copy is saved in (zenity, as the Open dialog).
+async fn choose_folder(start: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let mut cmd = tokio::process::Command::new("zenity");
+    cmd.args(["--file-selection", "--directory", "--title=Save the Copy In"]);
+    if let Some(dir) = start {
+        cmd.arg(format!("--filename={}/", dir.display()));
+    }
+    let out = match cmd.output().await {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("The file chooser (zenity) isn't installed, so another folder can't be chosen here.".into());
+        }
+        Err(e) => return Err(format!("The file chooser couldn't be opened: {e}")),
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)))
 }
 
 /// The Open dialog: the desktop's file chooser (zenity), as Settings uses.
@@ -1947,6 +2237,7 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
             "q" | "w" => Message::Quit,
             "c" => Message::Copy,
             "o" => Message::OpenDialog,
+            "s" => Message::SaveOpen,
             "z" if modifiers.shift() => Message::Redo,
             "Z" => Message::Redo,
             "y" => Message::Redo,
