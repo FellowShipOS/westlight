@@ -13,6 +13,8 @@ pub mod straighten;
 pub mod format;
 pub mod order;
 pub mod recovery;
+#[cfg(test)]
+mod smalldisk;
 
 pub use decode::{Decoded, Frame, Opened, Picture, decode};
 pub use format::Format;
