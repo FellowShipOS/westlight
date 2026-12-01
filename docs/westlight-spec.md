@@ -488,9 +488,9 @@ Checked in a VM booted from `fellowshipos-desktop-amd64-0.4.3.hybrid.iso` (the n
 | Set as wallpaper | Asks None, Xfce or GNOME, then Xfce's dialog; **the Fellowship desktop doesn't change** and no Fellowship setting is written | Saves the desktop's wallpaper choice (seen on current code in the nested test; the 0.4.3 desktop predates that setting) |
 | Copy to clipboard | Menu entry; contents not checked (no clipboard tool in the image) | Works on current code (nested test: PNG on the clipboard); on 0.4.3 the desktop is too old and Westlight says to log out and back in |
 | Properties | Hands over to the file manager's Properties (Nemo in 0.4.3): name with **rename**, type, size, dates, **permissions**, Open With | Its own card: file, size, colour profile, and EXIF (taken, camera, exposure, location) |
-| **Print** | **Yes** (GTK print dialog) | No |
-| Recently used, Clear private data | Yes | No |
-| Preferences | Background colour, smoothing, quality limit; fullscreen clock; **pointer hidden after 1 s in fullscreen**; slideshow time; invert wheel zoom; open maximized; wrap around; wallpaper method | None |
+| **Print** | **Yes** (GTK print dialog) | No (Chris: not needed for the replacement) |
+| Recently used, Clear private data | Yes | Since built: Recently Opened, with Clear the list |
+| Preferences | Background colour, smoothing, quality limit; fullscreen clock; **pointer hidden after 1 s in fullscreen**; slideshow time; invert wheel zoom; open maximized; wrap around; wallpaper method | Since built: wrap around, pointer hiding, fullscreen clock, reversed wheel zoom, background, slideshow time |
 | Escape | **Closes the app** when not fullscreen | Closes menus, cards and fullscreen; never the app (Ctrl+W, Ctrl+Q) |
 | Keyboard for every action | Menu bar with F10 | F10 opens the ⋮ menu, arrows and Enter (added during this check) |
 
@@ -499,15 +499,27 @@ Checked in a VM booted from `fellowshipos-desktop-amd64-0.4.3.hybrid.iso` (the n
 - **Trash on a live system:** the shared Trash code (Strider's, now also Westlight's) compared a file's device with the home Trash's. On an overlay filesystem a file can report its layer's device while folders report the overlay's, so items were trashed into a `.Trash-1000` folder beside them instead of the home Trash. It now asks the folder holding the item; checked in the VM. Strider had the same fault.
 - **Keyboard access:** Westlight's ⋮ menu had no keyboard route, so Set as Wallpaper and Open With needed a mouse. F10 (or the Menu key) now opens it.
 
-### Gaps for Chris to decide before replacement
+### Chris's picks (2026-11-30), now built
 
-- **Print**: Ristretto has it; Westlight doesn't (the open decision below).
-- **Wrap around** at the ends, Ristretto's default.
-- **Hiding the pointer in fullscreen** after a moment, which Westlight should simply do.
-- **Rename and permissions**, which Ristretto gets from the file manager's Properties.
-- **Recently used** pictures.
-- **Escape closing the window**: Ristretto users may expect it; Westlight uses Escape to back out of things, as the spec says.
-- The rest of Ristretto's preferences (background colour, fullscreen clock, wheel direction).
+Of the gaps the check found, Chris chose these for Westlight before it
+replaces Ristretto, and they are built and in the nested-session test:
+
+- **Wrap around:** Next on the last picture goes to the first, and back; on
+  by default, as in Ristretto, and a preference.
+- **The pointer hides** in fullscreen (and the slideshow) after two seconds
+  of keeping still; a preference, on by default.
+- **Rename and permissions** in Properties: the name can be changed in place
+  (never over another file, and keeping a picture's ending), and Owner, Group
+  and Others can each be set to None, Read, or Read and change; only the
+  file's owner can change them.
+- **Recently opened** pictures (the last 12, newest first, private to the
+  person) in the ⋮ menu, with Clear the list.
+- **Preferences** in the ⋮ menu: wrap around, hiding the pointer, a clock in
+  fullscreen, reversed Ctrl+wheel zoom, the background (theme, black, grey,
+  white) and the slideshow time, kept in `~/.config/westlight/settings`.
+
+Left out by Chris's choice: **Print**, and **Escape closing the window**
+(Escape keeps backing out of menus, cards and fullscreen).
 
 Neither viewer was timed on the Dell; that is still owed. Westlight needs a desktop at least as new as the wallpaper setting and the compositor's copy request, which a package dependency should state when Westlight is packaged.
 
@@ -576,8 +588,6 @@ Dependencies outside Westlight:
 Chris should settle these before the relevant phase:
 
 - Default for "Keep location" on Save copy (Phase 2).
-- Whether Print must be matched before replacement: Ristretto has it (confirmed in the VM).
-- Which of the other gaps in the coverage check to close before replacement: wrap around, rename and permissions, recently used, Escape closing the window, Ristretto's other preferences.
 - Standalone recovery store retention and size budget (Phase 2).
 - Local model choice and whether to pursue a local generative backend (end of Phase 4).
 - Initial cloud provider and acceptable per-edit cost; whether cloud waits for the system AI service (Phase 6).
