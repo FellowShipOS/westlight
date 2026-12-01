@@ -21,6 +21,9 @@ pub enum Op {
     Crop { x: u32, y: u32, width: u32, height: u32 },
     /// Scale to this size.
     Resize { width: u32, height: u32 },
+    /// Turn by a small angle, in tenths of a degree clockwise, and crop to
+    /// the rectangle inside (spec, "Straighten").
+    Straighten { tenths: i16, keep_shape: bool },
 }
 
 impl Op {
@@ -36,6 +39,7 @@ impl Op {
             Op::RotateRight | Op::RotateLeft => (h, w),
             Op::FlipHorizontal | Op::FlipVertical => (w, h),
             Op::Crop { width, height, .. } | Op::Resize { width, height } => (width, height),
+            Op::Straighten { tenths, keep_shape } => crate::straighten::size_after((w, h), tenths, keep_shape),
         }
     }
 
@@ -48,6 +52,7 @@ impl Op {
             Op::FlipVertical => "Flip upside down",
             Op::Crop { .. } => "Crop",
             Op::Resize { .. } => "Resize",
+            Op::Straighten { .. } => "Straighten",
         }
     }
 }
@@ -100,6 +105,15 @@ impl History {
         !self.done.is_empty() && self.done.iter().all(|op| op.is_lossless())
     }
 
+    /// The last edit, when it is a straighten: changing the angle again
+    /// replaces it rather than turning the pixels twice.
+    pub fn last_straighten(&self) -> Option<(i16, bool)> {
+        match self.done.last() {
+            Some(Op::Straighten { tenths, keep_shape }) => Some((*tenths, *keep_shape)),
+            _ => None,
+        }
+    }
+
     pub fn size_after(&self, size: (u32, u32)) -> (u32, u32) {
         self.done.iter().fold(size, |s, op| op.size_after(s))
     }
@@ -107,6 +121,9 @@ impl History {
 
 /// One operation on the pixels.
 pub fn apply_one(picture: &Picture, op: Op) -> Picture {
+    if let Op::Straighten { tenths, keep_shape } = op {
+        return crate::straighten::straighten(picture, tenths, keep_shape);
+    }
     let image = RgbaImage::from_raw(picture.width, picture.height, picture.rgba.clone()).expect("pixels match the size");
     let out = match op {
         Op::RotateRight => imageops::rotate90(&image),
@@ -123,6 +140,7 @@ pub fn apply_one(picture: &Picture, op: Op) -> Picture {
         Op::Resize { width, height } => {
             imageops::resize(&image, width.max(1), height.max(1), imageops::FilterType::Lanczos3)
         }
+        Op::Straighten { .. } => unreachable!("straightened above"),
     };
     let (width, height) = out.dimensions();
     Picture { width, height, rgba: out.into_raw() }
@@ -131,6 +149,19 @@ pub fn apply_one(picture: &Picture, op: Op) -> Picture {
 /// All the operations, in order, from the source pixels.
 pub fn apply(source: &Picture, ops: &[Op]) -> Picture {
     ops.iter().fold(source.clone(), |p, op| apply_one(&p, *op))
+}
+
+/// The picture no larger than `most` pixels a side, for the screen.
+pub fn shrink(picture: Picture, most: u32) -> Picture {
+    if picture.width <= most && picture.height <= most {
+        return picture;
+    }
+    let scale = most as f64 / picture.width.max(picture.height) as f64;
+    let w = ((picture.width as f64 * scale).round() as u32).max(1);
+    let h = ((picture.height as f64 * scale).round() as u32).max(1);
+    let full = RgbaImage::from_raw(picture.width, picture.height, picture.rgba).expect("pixels match the size");
+    let small = imageops::resize(&full, w, h, imageops::FilterType::Triangle);
+    Picture { width: w, height: h, rgba: small.into_raw() }
 }
 
 /// The other side of a size with the ratio kept: the height for a width,
@@ -206,8 +237,29 @@ mod tests {
     }
 
     #[test]
+    fn straighten_counts_as_an_edit_that_encodes_again() {
+        let op = Op::Straighten { tenths: 30, keep_shape: true };
+        assert!(!op.is_lossless());
+        assert_eq!(op.size_after((4000, 3000)), (3743, 2807));
+        let mut h = History::default();
+        h.push(Op::RotateRight);
+        assert_eq!(h.last_straighten(), None);
+        h.push(op);
+        assert_eq!(h.last_straighten(), Some((30, true)));
+        assert!(!h.lossless_only());
+    }
+
+    #[test]
     fn the_ratio_is_kept() {
         assert_eq!(keep_ratio((4000, 3000), 1000), 750);
         assert_eq!(keep_ratio((3000, 4000), 1), 1);
+    }
+
+    #[test]
+    fn shrinking_keeps_the_shape_and_leaves_small_pictures_be() {
+        let big = Picture { width: 4000, height: 3000, rgba: vec![0; 4000 * 3000 * 4] };
+        let small = shrink(big, 2000);
+        assert_eq!((small.width, small.height), (2000, 1500));
+        assert_eq!(shrink(numbered(), 2000), numbered());
     }
 }

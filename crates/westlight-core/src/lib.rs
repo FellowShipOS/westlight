@@ -9,6 +9,7 @@ pub mod edit;
 pub mod lossless;
 pub mod metadata;
 pub mod save;
+pub mod straighten;
 pub mod format;
 pub mod order;
 
