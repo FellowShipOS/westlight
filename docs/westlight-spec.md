@@ -94,8 +94,8 @@ and its icon are not in the image, and Ristretto stays the default.
 
 Next in Phase 2: the Rewind provider when the service's client is ready.
 
-How XMP and IPTC were read into the metadata rules (2026-12-01, for Chris
-to confirm): "Location" is the named place as well as the coordinates
+How XMP and IPTC were read into the metadata rules (Chris confirmed,
+2026-12-01): "Location" is the named place as well as the coordinates
 (Photoshop's and IPTC's City, State and Country, IPTC's Location fields),
 so removing the location leaves no town behind. XMP fields Westlight
 doesn't recognise go with the maker notes: kept only on a lossless turn
