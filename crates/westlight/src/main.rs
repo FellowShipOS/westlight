@@ -26,7 +26,9 @@ use std::time::Duration;
 use iced::widget::{button, column, container, image, mouse_area, row, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Font, Length, Point, Size, Subscription, Task, Theme, keyboard, mouse, window};
 use freedesktop_trash::Trashed;
+use westlight_core::Picture;
 use westlight_core::details::Details;
+use westlight_core::edit::{History, Op};
 use westlight_core::{Decoded, Entry};
 
 use opening::{Opening, Source};
@@ -112,7 +114,7 @@ struct App {
     /// the list, for Undo.
     trashed: Option<(Trashed, Entry, usize)>,
     /// The edit panel is open.
-    editing: bool,
+    panel_open: bool,
     /// The ⋮ menu is open.
     menu: bool,
     /// The entry the keyboard is on, when the menu was opened with F10.
@@ -144,6 +146,14 @@ struct App {
     /// The shown file's permission bits and whether they're ours.
     perms: Option<(u32, bool)>,
     recent: Vec<PathBuf>,
+    editing: Option<Editing>,
+    /// An edit is being worked out; others wait for it, in order.
+    working: bool,
+    queued: std::collections::VecDeque<Message>,
+    /// What was asked for while changes were open, done once they are
+    /// dealt with.
+    waiting: Option<Box<Message>>,
+    resize: ResizeForm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +162,29 @@ enum Card {
     Properties,
     Recent,
     Preferences,
+    /// Leaving a picture with changes: what to do with them.
+    Leave,
+    Resize,
 }
+
+/// The picture being edited: its upright full-size pixels as opened, the
+/// edits, and the pixels after them (spec, "Local editing requirements").
+struct Editing {
+    path: PathBuf,
+    source: Arc<Picture>,
+    history: History,
+    result: Arc<Picture>,
+}
+
+/// The Resize card's fields.
+#[derive(Debug, Clone)]
+pub(crate) struct ResizeForm {
+    pub(crate) width: String,
+    pub(crate) height: String,
+    pub(crate) linked: bool,
+}
+
+pub(crate) type ResizeFormView = ResizeForm;
 
 /// A slideshow under way (spec, "Everyday viewer actions").
 #[derive(Debug, Clone, Copy)]
@@ -251,6 +283,20 @@ enum Message {
     RenameText(String),
     Rename,
     SetAccess(fileops::Who, fileops::Access),
+    /// Make an edit to the picture shown.
+    Edit(Op),
+    /// An edit worked out: the picture, the source pixels, the edits, the result.
+    Edited(PathBuf, Result<(Arc<Picture>, History, Arc<Picture>), String>),
+    Redo,
+    /// Leave the picture and lose its changes (from the Leave card).
+    Discard,
+    CloseRequested,
+    ResizeOpen,
+    ResizeWidth(String),
+    ResizeHeight(String),
+    ResizeLinked(bool),
+    ResizePercent(u32),
+    ResizeApply,
     NoticeTimeout(u64),
     SlideTick(u64),
     SlideHint(u64),
@@ -281,7 +327,13 @@ impl App {
         let Opening { list, index, problem, source } = opening::open(&args);
         let (thumbnailer, thumbs_made) = freedesktop_thumbnails::Thumbnailer::start();
         let size = Size::new(1200.0, 780.0);
-        let mut settings = window::Settings { size, min_size: Some(Size::new(420.0, 300.0)), ..Default::default() };
+        let mut settings = window::Settings {
+            size,
+            min_size: Some(Size::new(420.0, 300.0)),
+            // Closing with changes asks first.
+            exit_on_close_request: false,
+            ..Default::default()
+        };
         settings.platform_specific.application_id = APP_ID.into();
         let (id, open) = window::open(settings);
         let mut app = App {
@@ -305,7 +357,7 @@ impl App {
             notice_generation: 0,
             trashed: None,
             choosing_fit: None,
-            editing: false,
+            panel_open: false,
             menu: false,
             menu_pick: None,
             source,
@@ -323,6 +375,11 @@ impl App {
             rename: String::new(),
             perms: None,
             recent: Vec::new(),
+            editing: None,
+            working: false,
+            queued: std::collections::VecDeque::new(),
+            waiting: None,
+            resize: ResizeForm { width: String::new(), height: String::new(), linked: true },
         };
         if let Some(entry) = app.list.get(index).filter(|_| !args.is_empty()) {
             settings::remember(&entry.path);
@@ -360,7 +417,7 @@ impl App {
         if self.fullscreen {
             return self.window_size;
         }
-        let panel = if self.editing { PANEL } else { 0.0 };
+        let panel = if self.panel_open { PANEL } else { 0.0 };
         let strip = if self.filmstrip { panels::STRIP } else { 0.0 };
         Size::new(
             (self.window_size.width - panel - 2.0 * MARGIN).max(1.0),
@@ -372,6 +429,10 @@ impl App {
     /// decode its neighbours ahead.
     fn show(&mut self, index: usize) -> Task<Message> {
         let Some(entry) = self.list.get(index) else { return Task::none() };
+        if self.editing.as_ref().is_some_and(|e| e.path != entry.path) {
+            self.editing = None;
+            self.queued.clear();
+        }
         self.index = index;
         self.zoom = Zoom::Fit;
         self.frame = 0;
@@ -533,6 +594,127 @@ impl App {
         self.centre = zoom::visible(picture, self.canvas(), scale, moved).2;
     }
 
+    /// How many edits the picture shown has.
+    fn changes(&self) -> usize {
+        match (&self.editing, self.current()) {
+            (Some(e), Some(entry)) if e.path == entry.path => e.history.changes(),
+            _ => 0,
+        }
+    }
+
+    /// The pixel size of the picture shown, after its edits.
+    fn picture_pixels(&self) -> Option<(u32, u32)> {
+        match &self.shown {
+            Shown::Ready(l) => Some((l.width, l.height)),
+            _ => None,
+        }
+    }
+
+    /// Why the picture shown can't be edited, if it can't.
+    fn not_editable(&self) -> Option<String> {
+        let entry = self.current()?;
+        let Shown::Ready(loaded) = &self.shown else { return Some("Wait for the picture to open.".into()) };
+        use westlight_core::Format;
+        match entry.format {
+            Format::Svg => Some("SVG drawings can be viewed but not edited.".into()),
+            Format::Tiff => Some("TIFF pictures can be viewed, but editing them comes later.".into()),
+            _ if loaded.frames.len() > 1 => Some("Animated pictures can be viewed but not edited.".into()),
+            _ => None,
+        }
+    }
+
+    /// Make an edit: worked out off the window's thread from the pixels as
+    /// they are now, or from the picture as opened for the first edit.
+    fn edit(&mut self, op: Op) -> Task<Message> {
+        if self.working {
+            return Task::none();
+        }
+        let Some(path) = self.current().map(|e| e.path.clone()) else { return Task::none() };
+        if let Some(why) = self.not_editable() {
+            self.notice = Some(Notice::bad(why));
+            return Task::none();
+        }
+        self.working = true;
+        let started = self.editing.as_ref().filter(|e| e.path == path).map(|e| (e.source.clone(), e.history.clone(), e.result.clone()));
+        let job_path = path.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let (source, mut history, now) = match started {
+                        Some(found) => found,
+                        None => {
+                            let source = Arc::new(first_frame(&job_path)?);
+                            (source.clone(), History::default(), source)
+                        }
+                    };
+                    history.push(op);
+                    let result = Arc::new(westlight_core::edit::apply_one(&now, op));
+                    Ok((source, history, result))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            },
+            move |outcome| Message::Edited(path.clone(), outcome),
+        )
+    }
+
+    fn undo_edit(&mut self) -> Task<Message> {
+        let Some(e) = self.editing.as_ref() else { return Task::none() };
+        if self.working {
+            return Task::none();
+        }
+        let mut history = e.history.clone();
+        history.undo();
+        self.rebuild(history)
+    }
+
+    fn redo_edit(&mut self) -> Task<Message> {
+        let Some(e) = self.editing.as_ref() else { return Task::none() };
+        if self.working || !e.history.can_redo() {
+            return Task::none();
+        }
+        let mut history = e.history.clone();
+        history.redo();
+        self.rebuild(history)
+    }
+
+    /// Work the edits out again from the source: Undo, and Redo.
+    fn rebuild(&mut self, history: History) -> Task<Message> {
+        let Some(e) = self.editing.as_ref() else { return Task::none() };
+        self.working = true;
+        let (path, source) = (e.path.clone(), e.source.clone());
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let result = Arc::new(westlight_core::edit::apply(&source, history.ops()));
+                    Ok((source, history, result))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            },
+            move |outcome| Message::Edited(path.clone(), outcome),
+        )
+    }
+
+    /// Show edited pixels in place of the picture as opened.
+    fn show_result(&mut self, result: &Picture) {
+        let (note, turned, profile) = match &self.shown {
+            Shown::Ready(l) => (l.note.clone(), l.turned, l.profile.clone()),
+            _ => (None, false, None),
+        };
+        let handle = image::Handle::from_rgba(result.width, result.height, result.rgba.clone());
+        self.shown = Shown::Ready(Arc::new(Loaded {
+            width: result.width,
+            height: result.height,
+            frames: vec![(handle, Duration::ZERO)],
+            note,
+            stated_size: None,
+            turned,
+            profile,
+        }));
+        self.zoom = Zoom::Fit;
+    }
+
     /// Change a preference and keep it.
     fn change(&mut self, edit: impl FnOnce(&mut settings::Settings)) -> Task<Message> {
         edit(&mut self.settings);
@@ -588,6 +770,14 @@ impl App {
     }
 
     fn step(&mut self, message: Message) -> Task<Message> {
+        // Leaving the picture with changes asks first (spec, "Make a basic
+        // edit"); what was asked for waits until the changes are dealt with.
+        if self.changes() > 0 && leaves_picture(&message) && self.card != Some(Card::Leave) {
+            self.waiting = Some(Box::new(message));
+            self.card = Some(Card::Leave);
+            self.menu = false;
+            return Task::none();
+        }
         // During a slideshow: Space pauses, + and - change the time, and
         // going by hand restarts the clock.
         if let Some(show) = self.slideshow {
@@ -731,6 +921,9 @@ impl App {
             }
             Message::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
             Message::Escape if self.card.is_some() => {
+                if self.card == Some(Card::Leave) {
+                    self.waiting = None;
+                }
                 self.card = None;
                 Task::none()
             }
@@ -751,6 +944,7 @@ impl App {
             Message::Escape if self.fullscreen => self.set_fullscreen(false),
             Message::Escape => Task::none(),
             Message::Quit => iced::exit(),
+            // A slideshow can't go on past changes; the Leave card asked.
             Message::Resized(size) => {
                 self.window_size = size;
                 Task::none()
@@ -813,7 +1007,114 @@ impl App {
                 self.menu = false;
                 self.trash()
             }
+            Message::Edit(_) | Message::Redo if self.working => {
+                self.queued.push_back(message);
+                Task::none()
+            }
+            Message::Undo if self.working && self.editing.is_some() => {
+                self.queued.push_back(message);
+                Task::none()
+            }
+            Message::Undo if self.editing.as_ref().is_some_and(|e| e.history.can_undo()) => self.undo_edit(),
             Message::Undo => self.undo_trash(),
+            Message::Redo => self.redo_edit(),
+            Message::Edit(op) => self.edit(op),
+            Message::Edited(path, outcome) => {
+                self.working = false;
+                match outcome {
+                    Ok((source, history, result)) if self.current().is_some_and(|e| e.path == path) => {
+                        self.show_result(&result);
+                        self.editing = Some(Editing { path, source, history, result });
+                    }
+                    Ok(_) => self.queued.clear(),
+                    Err(why) => {
+                        self.queued.clear();
+                        self.notice = Some(Notice::bad(why));
+                    }
+                }
+                // The next edit asked for while this one was worked out.
+                match self.queued.pop_front() {
+                    Some(next) => self.step(next),
+                    None => Task::none(),
+                }
+            }
+            Message::Discard if self.card != Some(Card::Leave) => Task::none(),
+            Message::Discard => {
+                self.card = None;
+                self.editing = None;
+                // Show the picture as it is on disk again, then go on.
+                if let Some(entry) = self.current().cloned()
+                    && let Some(Ok(loaded)) = self.cache.get(&entry.path)
+                {
+                    self.shown = Shown::Ready(loaded.clone());
+                }
+                match self.waiting.take() {
+                    Some(next) => self.step(*next),
+                    None => Task::none(),
+                }
+            }
+            Message::CloseRequested => iced::exit(),
+            Message::ResizeOpen => {
+                let Some((w, h)) = self.picture_pixels() else { return Task::none() };
+                if let Some(why) = self.not_editable() {
+                    self.notice = Some(Notice::bad(why));
+                    return Task::none();
+                }
+                self.resize = ResizeForm { width: w.to_string(), height: h.to_string(), linked: true };
+                self.card = Some(Card::Resize);
+                iced::widget::operation::focus(panels::RESIZE_WIDTH_ID)
+            }
+            Message::ResizeWidth(text) => {
+                let text: String = text.chars().filter(char::is_ascii_digit).take(6).collect();
+                if self.resize.linked
+                    && let (Some(size), Ok(w)) = (self.picture_pixels(), text.parse::<u32>())
+                {
+                    self.resize.height = westlight_core::edit::keep_ratio(size, w).to_string();
+                }
+                self.resize.width = text;
+                Task::none()
+            }
+            Message::ResizeHeight(text) => {
+                let text: String = text.chars().filter(char::is_ascii_digit).take(6).collect();
+                if self.resize.linked
+                    && let (Some((w, h)), Ok(new_h)) = (self.picture_pixels(), text.parse::<u32>())
+                {
+                    self.resize.width = westlight_core::edit::keep_ratio((h, w), new_h).to_string();
+                }
+                self.resize.height = text;
+                Task::none()
+            }
+            Message::ResizeLinked(on) => {
+                self.resize.linked = on;
+                if on
+                    && let (Some(size), Ok(w)) = (self.picture_pixels(), self.resize.width.parse::<u32>())
+                {
+                    self.resize.height = westlight_core::edit::keep_ratio(size, w).to_string();
+                }
+                Task::none()
+            }
+            Message::ResizePercent(percent) => {
+                let Some((w, h)) = self.picture_pixels() else { return Task::none() };
+                let scale = |v: u32| ((v as u64 * percent as u64 + 50) / 100).max(1).to_string();
+                self.resize.width = scale(w);
+                self.resize.height = scale(h);
+                Task::none()
+            }
+            Message::ResizeApply => {
+                let (Ok(width), Ok(height)) = (self.resize.width.parse::<u32>(), self.resize.height.parse::<u32>()) else {
+                    self.notice = Some(Notice::bad("Type a width and a height in pixels.".into()));
+                    return Task::none();
+                };
+                if width == 0 || height == 0 || width as u64 * height as u64 > westlight_core::decode::MAX_PIXELS {
+                    self.notice = Some(Notice::bad("That size is out of reach: at least 1 pixel, at most 268 megapixels.".into()));
+                    return Task::none();
+                }
+                self.card = None;
+                if self.picture_pixels() == Some((width, height)) {
+                    return Task::none();
+                }
+                self.edit(Op::Resize { width, height })
+            }
             Message::Copy => {
                 self.menu = false;
                 let Some(entry) = self.current().filter(|_| matches!(self.shown, Shown::Ready(_))) else { return Task::none() };
@@ -845,7 +1146,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleEdit => {
-                self.editing = !self.editing;
+                self.panel_open = !self.panel_open;
                 Task::none()
             }
             Message::ToggleMenu => {
@@ -906,6 +1207,14 @@ impl App {
                 if let Some(name) = gone {
                     self.notice = Some(Notice::bad(format!("\u{201c}{name}\u{201d} was moved or deleted.")));
                     return self.show(followed.index);
+                }
+                if followed.changed && self.changes() > 0 {
+                    // Edits stay; the file changed under them (spec, "Saving
+                    // and recovery": say so before anything could replace it).
+                    self.index = followed.index;
+                    let name = self.current().map(|e| e.name.clone()).unwrap_or_default();
+                    self.notice = Some(Notice::bad(format!("\u{201c}{name}\u{201d} changed on disk while you were editing it; your edits are kept.")));
+                    return Task::none();
                 }
                 if followed.changed {
                     return self.show(followed.index);
@@ -1152,6 +1461,8 @@ impl App {
 
     fn title(&self, _: window::Id) -> String {
         match self.current() {
+            // A star while there are changes that aren't saved.
+            Some(entry) if self.changes() > 0 => format!("*{} — Westlight", entry.name),
             Some(entry) => format!("{} — Westlight", entry.name),
             None => "Westlight".into(),
         }
@@ -1194,6 +1505,8 @@ impl App {
                 }
                 Card::Recent => panels::recent(&self.recent),
                 Card::Preferences => panels::preferences(&self.settings),
+                Card::Leave => panels::leave(&entry.name, self.changes()),
+                Card::Resize => panels::resize(&self.resize, self.picture_pixels().unwrap_or((1, 1))),
             });
         }
         if self.fullscreen && self.settings.clock {
@@ -1208,7 +1521,7 @@ impl App {
             return layers.into();
         }
         let middle: Element<'_, Message> =
-            if self.editing { row![self.view_panel(), layers].into() } else { layers.into() };
+            if self.panel_open { row![self.view_panel(), layers].into() } else { layers.into() };
         let mut page = column![self.view_toolbar(), middle];
         if self.filmstrip {
             page = page.push(panels::filmstrip(&self.list, self.index, &self.thumbs));
@@ -1244,7 +1557,7 @@ impl App {
         ]
         .spacing(14)
         .align_y(Alignment::Center);
-        let edit = labelled("edit", "Edit", true, Message::ToggleEdit, if self.editing { ui::gold } else { ui::outlined });
+        let edit = labelled("edit", "Edit", true, Message::ToggleEdit, if self.panel_open { ui::gold } else { ui::outlined });
         let right = row![edit, icon_button("fullscreen", true, Message::ToggleFullscreen), icon_button("more", true, Message::ToggleMenu)]
             .spacing(14)
             .align_y(Alignment::Center);
@@ -1268,19 +1581,29 @@ impl App {
                 .align_y(Alignment::Center);
             button(line).padding([8, 18]).width(Length::Fill).style(ui::quiet).on_press(Message::NotYet("Ask AI"))
         };
-        let tile = |icon: &'static str, words: &'static str, message: Message| {
-            let line = row![ui::icon(icon, 20.0, ui::ink(false)), text(words).size(17)].spacing(10).align_y(Alignment::Center);
-            button(container(line).center_x(Length::Fill)).padding([10, 8]).width(Length::Fill).style(ui::tile).on_press(message)
+        let tile = |icon: &'static str, words: &'static str, message: Option<Message>| {
+            let ink = ui::ink(message.is_some());
+            let line = row![ui::icon(icon, 20.0, ink), text(words).size(17).color(ink)].spacing(10).align_y(Alignment::Center);
+            button(container(line).center_x(Length::Fill)).padding([10, 8]).width(Length::Fill).style(ui::tile).on_press_maybe(message)
         };
         let semibold = Font { weight: iced::font::Weight::Semibold, ..look::font() };
+        let can_edit = self.not_editable().is_none() && !self.working;
+        let tool = |icon: &'static str, words: &'static str, keys: &'static str, message: Message| -> Element<'_, Message> {
+            let ink = ui::ink(can_edit);
+            let line = row![ui::icon(icon, 20.0, ink), text(words).size(17).color(ink), space::horizontal(), text(keys).size(13).color(l.muted)]
+                .spacing(16)
+                .align_y(Alignment::Center);
+            button(line).padding([8, 18]).width(Length::Fill).style(ui::quiet).on_press_maybe(can_edit.then_some(message)).into()
+        };
         let tools = column![
             heading("Transform"),
             column![
-                item("rotate-left", "Rotate left"),
-                item("rotate-right", "Rotate right"),
-                item("flip", "Flip"),
+                tool("rotate-left", "Rotate left", "Shift+R", Message::Edit(Op::RotateLeft)),
+                tool("rotate-right", "Rotate right", "R", Message::Edit(Op::RotateRight)),
+                tool("flip", "Flip", "H", Message::Edit(Op::FlipHorizontal)),
+                tool("flip-vertical", "Flip upside down", "V", Message::Edit(Op::FlipVertical)),
                 item("crop", "Crop"),
-                item("resize", "Resize"),
+                tool("resize", "Resize", "", Message::ResizeOpen),
             ],
             hrule(),
             heading("Adjust"),
@@ -1294,8 +1617,12 @@ impl App {
         let body = column![
             text("Edit image").size(24).font(semibold),
             scrollable(tools).height(Length::Fill),
-            text("Editing comes in the next phase; these say so for now.").size(13).color(l.muted),
-            row![tile("undo", "Undo", Message::NotYet("Undo for edits")), tile("redo", "Redo", Message::NotYet("Redo"))].spacing(12),
+            text("Saving edits comes next; until then they can be undone or left behind.").size(13).color(l.muted),
+            row![
+                tile("undo", "Undo", self.editing.as_ref().is_some_and(|e| e.history.can_undo()).then_some(Message::Undo)),
+                tile("redo", "Redo", self.editing.as_ref().is_some_and(|e| e.history.can_redo()).then_some(Message::Redo)),
+            ]
+            .spacing(12),
         ]
         .spacing(12)
         .padding([22, 18]);
@@ -1431,7 +1758,18 @@ impl App {
         }
         let facts = iced::widget::Row::from_vec(facts).spacing(28).align_y(Alignment::Center);
         let has_picture = matches!(self.shown, Shown::Ready(_));
-        let changes = text(if has_picture { "No changes" } else { "" }).size(16);
+        let n = self.changes();
+        let lossless = n > 0
+            && self.current().is_some_and(|e| e.format == westlight_core::Format::Jpeg)
+            && self.editing.as_ref().is_some_and(|e| e.history.lossless_only());
+        let changes = match n {
+            _ if !has_picture => String::new(),
+            0 => "No changes".into(),
+            1 => "1 change".into(),
+            n => format!("{n} changes"),
+        };
+        let changes = if lossless { format!("{changes} \u{b7} lossless") } else { changes };
+        let changes = text(changes).size(16);
         let save = button(text("Save copy").size(16)).padding([8, 16]).style(ui::outlined).on_press_maybe(
             has_picture.then_some(Message::NotYet("Saving a copy")),
         );
@@ -1472,6 +1810,7 @@ impl App {
             clock,
             window::resize_events().map(|(_, size)| Message::Resized(size)),
             window::close_events().map(|_| Message::Closed),
+            window::close_requests().map(|_| Message::CloseRequested),
         ])
     }
 }
@@ -1503,6 +1842,34 @@ fn view_fit_choice<'a>(picked: usize) -> Element<'a, Message> {
     choices = choices.push(button(text("Cancel").size(14)).padding([8, 12]).style(ui::quiet).on_press(Message::Escape));
     let card = container(choices).padding(18).style(ui::card);
     container(card).center(Length::Fill).into()
+}
+
+/// The upright full-size pixels of a still picture, for editing.
+fn first_frame(path: &Path) -> Result<Picture, String> {
+    match westlight_core::decode(path)?.decoded {
+        Decoded::Still(p) => Ok(p),
+        Decoded::Animated(_) => Err("Animated pictures can be viewed but not edited.".into()),
+    }
+}
+
+/// Whether a message would move off the picture shown, or close the app.
+fn leaves_picture(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Next
+            | Message::Previous
+            | Message::First
+            | Message::Last
+            | Message::Jump(_)
+            | Message::Trash
+            | Message::Chosen(Ok(Some(_)))
+            | Message::OpenRecent(_)
+            | Message::OpenWith
+            | Message::SlideTick(_)
+            | Message::Slideshow
+            | Message::Quit
+            | Message::CloseRequested
+    )
 }
 
 /// Open With's list without Westlight itself (it is already open) and
@@ -1580,6 +1947,9 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
             "q" | "w" => Message::Quit,
             "c" => Message::Copy,
             "o" => Message::OpenDialog,
+            "z" if modifiers.shift() => Message::Redo,
+            "Z" => Message::Redo,
+            "y" => Message::Redo,
             "z" => Message::Undo,
             "0" => Message::Fit,
             "=" | "+" => Message::ZoomIn,
@@ -1593,6 +1963,12 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
             "1" => Message::Actual,
             "f" => Message::ToggleFullscreen,
             "e" => Message::ToggleEdit,
+            "r" => Message::Edit(Op::RotateRight),
+            "R" => Message::Edit(Op::RotateLeft),
+            "h" => Message::Edit(Op::FlipHorizontal),
+            "v" => Message::Edit(Op::FlipVertical),
+            "s" => Message::ResizeOpen,
+            "d" => Message::Discard,
             "t" => Message::ToggleFilmstrip,
             _ => return None,
         },
@@ -1686,6 +2062,16 @@ mod tests {
         assert!(tidy.default.is_none());
         let names: Vec<&str> = tidy.others.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["GIMP", "Chrome"]);
+    }
+
+    #[test]
+    fn moving_off_the_picture_is_guarded_but_looking_around_is_not() {
+        assert!(leaves_picture(&Message::Next));
+        assert!(leaves_picture(&Message::Trash));
+        assert!(leaves_picture(&Message::CloseRequested));
+        assert!(!leaves_picture(&Message::ZoomIn));
+        assert!(!leaves_picture(&Message::Edit(Op::RotateRight)));
+        assert!(!leaves_picture(&Message::Properties));
     }
 
     #[test]

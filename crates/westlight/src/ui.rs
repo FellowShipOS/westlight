@@ -41,6 +41,7 @@ fn body(name: &str) -> &'static str {
         "close" => r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
         "recent" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
         "preferences" => r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>"#,
+        "flip-vertical" => r#"<path d="M3 12h18"/><path d="M7 9L17 3v6Z"/><path d="M7 15l10 6v-6Z"/>"#,
         "filmstrip" => r#"<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M7 15v4M12 15v4M17 15v4"/>"#,
         _ => r#"<circle cx="12" cy="12" r="8"/>"#,
     }
@@ -207,7 +208,7 @@ mod tests {
         for name in [
             "folder", "previous", "next", "down", "minus", "plus", "edit", "fullscreen", "more", "rotate-left",
             "rotate-right", "flip", "crop", "resize", "light", "straighten", "erase", "annotate", "ask", "undo",
-            "redo", "copy", "wallpaper", "trash", "open-with", "slideshow", "properties", "close", "filmstrip", "recent", "preferences",
+            "redo", "copy", "wallpaper", "trash", "open-with", "slideshow", "properties", "close", "filmstrip", "recent", "preferences", "flip-vertical",
         ] {
             assert_ne!(body(name), body("no such icon"), "{name} has no drawing");
         }

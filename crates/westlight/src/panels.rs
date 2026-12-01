@@ -292,6 +292,65 @@ fn when(t: std::time::SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(t).format("%-d %B %Y, %H:%M").to_string()
 }
 
+/// Leaving a picture with changes that aren't saved.
+pub fn leave<'a>(name: &str, changes: usize) -> Element<'a, Message> {
+    let l = look();
+    let what = if changes == 1 { "1 change".to_string() } else { format!("{changes} changes") };
+    let body = column![
+        text(format!("\u{201c}{name}\u{201d} has {what} that aren't saved. Saving comes in a later version, so leaving loses them.")).size(14),
+        row![
+            space::horizontal(),
+            button(text("Keep editing (Esc)").size(14)).padding([8, 14]).style(ui::quiet).on_press(Message::Escape),
+            button(text("Discard changes (D)").size(14)).padding([8, 14]).style(ui::outlined).on_press(Message::Discard),
+        ]
+        .spacing(10),
+    ]
+    .spacing(16);
+    let _ = l;
+    card("Leave your changes?".into(), body.into(), 440.0)
+}
+
+pub const RESIZE_WIDTH_ID: &str = "resize-width";
+
+/// Resize: width and height in pixels, linked by default, with quick
+/// percentages and a word when it would enlarge.
+pub fn resize<'a>(form: &crate::ResizeFormView, now: (u32, u32)) -> Element<'a, Message> {
+    let l = look();
+    let field = |value: &str, on: fn(String) -> Message| {
+        text_input("", value).size(15).padding([6, 10]).width(110).on_input(on).on_submit(Message::ResizeApply)
+    };
+    let width_field = field(&form.width, Message::ResizeWidth).id(RESIZE_WIDTH_ID);
+    let mut percents = row![].spacing(6);
+    for p in [25, 50, 75, 100, 200] {
+        percents = percents.push(button(text(format!("{p}%")).size(13)).padding([4, 10]).style(ui::quiet).on_press(Message::ResizePercent(p)));
+    }
+    let asked = (form.width.parse::<u32>().unwrap_or(0), form.height.parse::<u32>().unwrap_or(0));
+    let note = if asked.0 > now.0 || asked.1 > now.1 {
+        text("Larger than the picture: it will look softer, as no detail can be added.").size(13).color(l.warning)
+    } else {
+        text(format!("Now {} \u{00d7} {} pixels.", now.0, now.1)).size(13).color(l.muted)
+    };
+    let body = column![
+        row![text("Width").size(14).width(60), width_field, text("pixels").size(13).color(l.muted)]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        row![text("Height").size(14).width(60), field(&form.height, Message::ResizeHeight), text("pixels").size(13).color(l.muted)]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        toggler(form.linked).label("Keep the shape").text_size(14).on_toggle(Message::ResizeLinked),
+        percents,
+        note,
+        row![
+            space::horizontal(),
+            button(text("Cancel").size(14)).padding([8, 14]).style(ui::quiet).on_press(Message::Escape),
+            button(text("Resize").size(14)).padding([8, 14]).style(ui::gold).on_press(Message::ResizeApply),
+        ]
+        .spacing(10),
+    ]
+    .spacing(12);
+    card("Resize".into(), body.into(), 420.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
