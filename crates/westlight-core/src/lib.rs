@@ -5,6 +5,7 @@
 
 pub mod decode;
 pub mod details;
+pub mod edit;
 pub mod format;
 pub mod order;
 

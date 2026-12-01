@@ -24,7 +24,7 @@ pub const MAX_ANIMATION_BYTES: u64 = 512 << 20;
 const SVG_LONGEST: f32 = 4096.0;
 
 /// An RGBA picture.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
