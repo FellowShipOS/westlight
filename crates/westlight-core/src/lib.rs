@@ -6,6 +6,8 @@
 pub mod decode;
 pub mod details;
 pub mod edit;
+pub mod metadata;
+pub mod save;
 pub mod format;
 pub mod order;
 

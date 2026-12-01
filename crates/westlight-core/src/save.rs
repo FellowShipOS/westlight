@@ -1,0 +1,309 @@
+//! Saving a picture (spec, "Save" and "Saving and recovery"): encoding to
+//! JPEG, PNG or WebP with the photo details and colour profile asked for,
+//! and writing so that a failure never leaves a half-written file or harms
+//! the one already there.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use image::ImageEncoder;
+
+use crate::decode::Picture;
+use crate::format::Format;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Jpeg,
+    Png,
+    /// Lossless WebP: the encoder Westlight has. Lossy WebP needs libwebp,
+    /// a choice still to bring to Chris.
+    Webp,
+}
+
+impl Output {
+    pub const ALL: [Output; 3] = [Output::Jpeg, Output::Png, Output::Webp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Output::Jpeg => "JPEG",
+            Output::Png => "PNG",
+            Output::Webp => "WebP",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Output::Jpeg => "jpg",
+            Output::Png => "png",
+            Output::Webp => "webp",
+        }
+    }
+
+    /// What a picture of this type is saved as by default: its own type
+    /// where Westlight can write it, else PNG (which loses nothing).
+    pub fn for_format(format: Format) -> Output {
+        match format {
+            Format::Jpeg => Output::Jpeg,
+            Format::Webp => Output::Webp,
+            _ => Output::Png,
+        }
+    }
+
+    /// The output takes a quality setting.
+    pub fn has_quality(self) -> bool {
+        self == Output::Jpeg
+    }
+
+    pub fn keeps_transparency(self) -> bool {
+        self != Output::Jpeg
+    }
+}
+
+/// What to save.
+pub struct Request<'a> {
+    pub picture: &'a Picture,
+    pub output: Output,
+    /// JPEG quality, 1 to 100.
+    pub quality: u8,
+    /// EXIF as TIFF bytes (from `metadata::rewrite`).
+    pub exif: Option<Vec<u8>>,
+    /// The colour profile to embed.
+    pub icc: Option<Vec<u8>>,
+    /// What transparent parts become in a format without transparency.
+    pub background: [u8; 3],
+}
+
+pub fn has_transparency(p: &Picture) -> bool {
+    p.rgba.as_chunks::<4>().0.iter().any(|c| c[3] != 255)
+}
+
+/// The picture's pixels laid over a colour, without alpha.
+fn flatten(p: &Picture, bg: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(p.rgba.len() / 4 * 3);
+    for c in p.rgba.as_chunks::<4>().0 {
+        let a = c[3] as u32;
+        for i in 0..3 {
+            out.push(((c[i] as u32 * a + bg[i] as u32 * (255 - a) + 127) / 255) as u8);
+        }
+    }
+    out
+}
+
+fn failed(e: impl std::fmt::Display) -> String {
+    format!("The picture couldn't be made into the chosen type: {e}")
+}
+
+/// The saved file's bytes.
+pub fn encode(req: &Request) -> Result<Vec<u8>, String> {
+    let p = req.picture;
+    let mut out = Vec::new();
+    match req.output {
+        Output::Jpeg => {
+            let rgb = flatten(p, req.background);
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, req.quality.clamp(1, 100));
+            if let Some(icc) = &req.icc {
+                let _ = enc.set_icc_profile(icc.clone());
+            }
+            if let Some(exif) = &req.exif {
+                let _ = enc.set_exif_metadata(exif.clone());
+            }
+            enc.write_image(&rgb, p.width, p.height, image::ExtendedColorType::Rgb8).map_err(failed)?;
+        }
+        Output::Png => {
+            let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+            if let Some(icc) = &req.icc {
+                let _ = enc.set_icc_profile(icc.clone());
+            }
+            if let Some(exif) = &req.exif {
+                let _ = enc.set_exif_metadata(exif.clone());
+            }
+            if has_transparency(p) {
+                enc.write_image(&p.rgba, p.width, p.height, image::ExtendedColorType::Rgba8).map_err(failed)?;
+            } else {
+                let rgb = flatten(p, [0, 0, 0]);
+                enc.write_image(&rgb, p.width, p.height, image::ExtendedColorType::Rgb8).map_err(failed)?;
+            }
+        }
+        Output::Webp => {
+            let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+            if let Some(icc) = &req.icc {
+                let _ = enc.set_icc_profile(icc.clone());
+            }
+            if let Some(exif) = &req.exif {
+                let _ = enc.set_exif_metadata(exif.clone());
+            }
+            enc.write_image(&p.rgba, p.width, p.height, image::ExtendedColorType::Rgba8).map_err(failed)?;
+        }
+    }
+    Ok(out)
+}
+
+/// "IMG_1 (edited).jpg": a name for the copy beside the original, numbered
+/// when taken.
+pub fn copy_name(original: &Path, output: Output) -> PathBuf {
+    let dir = original.parent().unwrap_or(Path::new("."));
+    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
+    let ext = output.extension();
+    let mut n = 1;
+    loop {
+        let name = if n == 1 { format!("{stem} (edited).{ext}") } else { format!("{stem} (edited {n}).{ext}") };
+        let path = dir.join(name);
+        if path.symlink_metadata().is_err() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// Write bytes to `dest` whole or not at all: into a hidden file beside it,
+/// synced to disk, then moved into place. Without `replace`, an existing
+/// file is never touched. A failure removes the hidden file and leaves
+/// whatever was at `dest` as it was.
+pub fn write_whole(dest: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+    let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = name_of(dest);
+    if !replace && dest.symlink_metadata().is_ok() {
+        return Err(format!("There is already a file called \u{201c}{name}\u{201d} there."));
+    }
+    let tmp = dir.join(format!(".{name}.westlight-{}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(match e.kind() {
+            std::io::ErrorKind::PermissionDenied => format!("Westlight isn't allowed to write in {}.", dir.display()),
+            std::io::ErrorKind::StorageFull => format!("There isn't room on the disk for \u{201c}{name}\u{201d}."),
+            _ => format!("\u{201c}{name}\u{201d} couldn't be written: {e}"),
+        });
+    }
+    let placed = if replace {
+        std::fs::rename(&tmp, dest)
+    } else {
+        // A hard link fails if something appeared at `dest` meanwhile, so a
+        // file is never replaced by accident; disks without hard links
+        // (some shares) fall back to a rename after the check above.
+        match std::fs::hard_link(&tmp, dest) {
+            Ok(()) => std::fs::remove_file(&tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) => std::fs::rename(&tmp, dest),
+        }
+    };
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("\u{201c}{name}\u{201d} couldn't be put in place: {e}"));
+    }
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("westlight-save-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn half_clear() -> Picture {
+        // Two pixels: opaque red, and see-through blue.
+        Picture { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 0, 255, 0] }
+    }
+
+    fn request(p: &Picture, output: Output) -> Request<'_> {
+        Request { picture: p, output, quality: 92, exif: None, icc: None, background: [255, 255, 255] }
+    }
+
+    #[test]
+    fn every_output_reopens_at_its_size_and_jpeg_flattens_onto_the_background() {
+        let p = half_clear();
+        for output in Output::ALL {
+            let bytes = encode(&request(&p, output)).unwrap();
+            let back = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(back.dimensions(), (2, 1), "{output:?}");
+            if output.keeps_transparency() {
+                assert_eq!(back.get_pixel(1, 0)[3], 0, "{output:?} keeps the clear pixel");
+            } else {
+                assert!(back.get_pixel(1, 0)[0] > 200, "JPEG puts white under the clear pixel");
+            }
+        }
+    }
+
+    #[test]
+    fn exif_and_profile_go_into_each_output() {
+        let p = half_clear();
+        let mut w = exif::experimental::Writer::new();
+        let model = exif::Field {
+            tag: exif::Tag::Model,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Ascii(vec![b"Test".to_vec()]),
+        };
+        w.push_field(&model);
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        w.write(&mut tiff, false).unwrap();
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        for output in Output::ALL {
+            let mut req = request(&p, output);
+            req.exif = Some(tiff.get_ref().clone());
+            req.icc = Some(icc.clone());
+            let bytes = encode(&req).unwrap();
+            let exif = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&bytes)).unwrap();
+            assert!(exif.get_field(exif::Tag::Model, exif::In::PRIMARY).is_some(), "{output:?} carries EXIF");
+            let mut dec = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+            assert_eq!(image::ImageDecoder::icc_profile(&mut dec).unwrap(), Some(icc.clone()), "{output:?} carries the profile");
+        }
+    }
+
+    #[test]
+    fn a_copy_never_overwrites_and_a_failed_write_leaves_the_old_file() {
+        let d = scratch("write");
+        let dest = d.join("a.jpg");
+        write_whole(&dest, b"first", false).unwrap();
+        assert!(write_whole(&dest, b"second", false).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        write_whole(&dest, b"third", true).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"third");
+        // A folder Westlight may not write in: the error says so, nothing is left behind.
+        use std::os::unix::fs::PermissionsExt;
+        let locked = d.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("b.png"), b"old").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = write_whole(&locked.join("b.png"), b"new", true);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unsafe { libc_getuid() } != 0 {
+            assert!(refused.unwrap_err().contains("isn't allowed"));
+            assert_eq!(std::fs::read(locked.join("b.png")).unwrap(), b"old");
+        }
+        let left: Vec<_> = std::fs::read_dir(&locked).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no hidden file left behind: {left:?}");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    unsafe extern "C" {
+        #[link_name = "getuid"]
+        fn libc_getuid() -> u32;
+    }
+
+    #[test]
+    fn copies_are_named_beside_the_original() {
+        let d = scratch("names");
+        let orig = d.join("IMG_1.jpg");
+        assert_eq!(copy_name(&orig, Output::Png), d.join("IMG_1 (edited).png"));
+        std::fs::write(d.join("IMG_1 (edited).png"), b"x").unwrap();
+        assert_eq!(copy_name(&orig, Output::Png), d.join("IMG_1 (edited 2).png"));
+        std::fs::remove_dir_all(d).ok();
+    }
+}

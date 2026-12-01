@@ -51,7 +51,7 @@ pub fn read(path: &Path) -> Details {
         camera,
         lens: text(Tag::LensModel),
         exposure: (!exposure.is_empty()).then(|| exposure.join(", ")),
-        location: location(&exif),
+        location: location_of(&exif),
     }
 }
 
@@ -66,7 +66,7 @@ fn degrees(exif: &exif::Exif, tag: Tag, reference: Tag, negative: &str) -> Optio
     value.is_finite().then_some(if sign { -value } else { value })
 }
 
-fn location(exif: &exif::Exif) -> Option<(f64, f64)> {
+pub fn location_of(exif: &exif::Exif) -> Option<(f64, f64)> {
     Some((
         degrees(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef, "S")?,
         degrees(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef, "W")?,

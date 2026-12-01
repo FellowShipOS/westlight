@@ -157,6 +157,37 @@ fn still(path: &Path) -> Result<Opened, String> {
     })
 }
 
+/// The upright, full-size pixels as stored, without colour conversion, and
+/// the colour profile's bytes: what editing works on and saving writes, so
+/// a photo keeps its own colours and profile (spec, "Metadata").
+pub fn source(path: &Path) -> Result<(Picture, Option<Vec<u8>>), String> {
+    let mut reader = ImageReader::open(path).map_err(readable)?.with_guessed_format().map_err(readable)?;
+    reader.limits(limits());
+    let mut decoder = reader.into_decoder().map_err(readable)?;
+    let (width, height) = decoder.dimensions();
+    if let Some(why) = too_big(width, height) {
+        return Err(why);
+    }
+    let orientation = decoder.orientation().ok().filter(|o| *o != image::metadata::Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut image = DynamicImage::from_decoder(decoder).map_err(readable)?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    let (width, height) = (image.width(), image.height());
+    Ok((Picture { width, height, rgba: image.into_rgba8().into_raw() }, icc))
+}
+
+/// A copy for the screen: converted from the picture's profile to sRGB.
+pub fn to_screen(picture: &Picture, icc: Option<&[u8]>) -> Picture {
+    let mut shown = picture.clone();
+    if let Some(Ok(profile)) = icc.map(to_srgb_profile) {
+        let name = profile_name(&profile);
+        let _ = convert_to_srgb(&profile, &name, &mut shown.rgba);
+    }
+    shown
+}
+
 fn to_srgb_profile(icc: &[u8]) -> Result<moxcms::ColorProfile, String> {
     moxcms::ColorProfile::new_from_slice(icc).map_err(|e| format!("The picture's colour profile couldn't be read ({e:?}); its colours may look off."))
 }
