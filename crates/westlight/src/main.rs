@@ -15,6 +15,7 @@ mod opening;
 mod panels;
 mod settings;
 mod strider;
+mod tools;
 mod ui;
 mod zoom;
 
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{button, column, container, image, mouse_area, row, scrollable, space, stack, text};
+use iced::widget::{button, canvas, column, container, image, mouse_area, row, scrollable, slider, space, stack, text, text_input, toggler};
 use iced::{Alignment, Color, Element, Font, Length, Point, Size, Subscription, Task, Theme, keyboard, mouse, window};
 use freedesktop_trash::Trashed;
 use westlight_core::Picture;
@@ -157,6 +158,32 @@ struct App {
     waiting: Option<Box<Message>>,
     resize: ResizeForm,
     save: Option<SaveForm>,
+    /// Crop or Straighten, open on the canvas.
+    tool: Option<Tool>,
+    shift: bool,
+}
+
+/// A tool open on the canvas, its settings in the panel with Apply and
+/// Cancel (spec, "Edit image panel").
+#[derive(Debug, Clone)]
+enum Tool {
+    Crop { rect: tools::Rect, ratio: tools::Ratio },
+    Straighten {
+        tenths: i16,
+        keep_shape: bool,
+        /// The angle as typed.
+        typed: String,
+        /// The picture before the turn, for the screen, and its size; while
+        /// it is worked out, `None`.
+        base: Option<(image::Handle, (u32, u32))>,
+        /// The last edit is a straighten and this one takes its place.
+        replaces: bool,
+    },
+}
+
+/// "+2.5" for 25 tenths.
+fn angle_text(tenths: i16) -> String {
+    if tenths == 0 { "0.0".into() } else { format!("{:+.1}", tenths as f32 / 10.0) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,9 +208,10 @@ struct Editing {
     icc: Option<Arc<Vec<u8>>>,
     history: History,
     result: Arc<Picture>,
-    /// How many of the changes went into the last saved copy; changes past
-    /// it are the unsaved ones.
-    saved: Option<usize>,
+    /// The edits in the last saved copy: while they are the edits made,
+    /// nothing is unsaved (a count would be fooled by Undo and a new edit,
+    /// or by a straighten replaced).
+    saved: Option<Vec<Op>>,
 }
 
 /// An edit worked out off the window's thread: the editing state, and the
@@ -373,6 +401,18 @@ enum Message {
     ResizeLinked(bool),
     ResizePercent(u32),
     ResizeApply,
+    CropOpen,
+    CropRect(tools::Rect),
+    CropRatio(tools::Ratio),
+    StraightenOpen,
+    StraightenBase(PathBuf, Result<(image::Handle, (u32, u32)), String>),
+    StraightenTo(i16),
+    StraightenBy(i16),
+    StraightenSlide(f32),
+    StraightenText(String),
+    StraightenKeep(bool),
+    ToolApply,
+    ToolCancel,
     NoticeTimeout(u64),
     SlideTick(u64),
     SlideHint(u64),
@@ -457,6 +497,8 @@ impl App {
             waiting: None,
             resize: ResizeForm { width: String::new(), height: String::new(), linked: true },
             save: None,
+            tool: None,
+            shift: false,
         };
         if let Some(entry) = app.list.get(index).filter(|_| !args.is_empty()) {
             settings::remember(&entry.path);
@@ -674,7 +716,7 @@ impl App {
     /// How many edits the picture shown has.
     fn changes(&self) -> usize {
         match (&self.editing, self.current()) {
-            (Some(e), Some(entry)) if e.path == entry.path && e.saved != Some(e.history.changes()) => e.history.changes(),
+            (Some(e), Some(entry)) if e.path == entry.path && e.saved.as_deref() != Some(e.history.ops()) => e.history.changes(),
             _ => 0,
         }
     }
@@ -861,6 +903,43 @@ impl App {
     }
 
     fn step(&mut self, message: Message) -> Task<Message> {
+        // While Crop or Straighten is open, the arrows turn (Straighten),
+        // Enter applies, Escape cancels, and the view stays fitted; leaving
+        // the picture or making another edit closes the tool first.
+        if let Some(tool) = &self.tool {
+            let straighten = matches!(tool, Tool::Straighten { .. });
+            match &message {
+                Message::Next | Message::Previous if self.card.is_none() && !self.menu => {
+                    if straighten {
+                        let step = if self.shift { 10 } else { 1 };
+                        return self.step(Message::StraightenBy(if matches!(message, Message::Next) { step } else { -step }));
+                    }
+                    return Task::none();
+                }
+                Message::First | Message::Last | Message::Space if self.card.is_none() && !self.menu => return Task::none(),
+                Message::Enter if self.card.is_none() && !self.menu => return self.step(Message::ToolApply),
+                Message::Escape if self.card.is_none() && !self.menu => {
+                    self.tool = None;
+                    return Task::none();
+                }
+                Message::ToggleFullscreen | Message::ZoomIn | Message::ZoomOut | Message::Fit | Message::Actual => return Task::none(),
+                m if leaves_picture(m)
+                    || matches!(
+                        m,
+                        Message::Edit(_)
+                            | Message::Undo
+                            | Message::Redo
+                            | Message::ResizeOpen
+                            | Message::SaveOpen
+                            | Message::ToggleEdit
+                            | Message::OpenDialog
+                    ) =>
+                {
+                    self.tool = None;
+                }
+                _ => {}
+            }
+        }
         // Leaving the picture with changes asks first (spec, "Make a basic
         // edit"); what was asked for waits until the changes are dealt with.
         if self.changes() > 0 && leaves_picture(&message) && self.card != Some(Card::Leave) {
@@ -1092,6 +1171,7 @@ impl App {
             }
             Message::Modifiers(modifiers) => {
                 self.ctrl = modifiers.control();
+                self.shift = modifiers.shift();
                 Task::none()
             }
             Message::Trash => {
@@ -1115,7 +1195,7 @@ impl App {
                 match outcome {
                     Ok(worked) if self.current().is_some_and(|e| e.path == path) => {
                         self.show_result(&worked);
-                        let saved = self.editing.as_ref().filter(|e| e.path == path).and_then(|e| e.saved);
+                        let saved = self.editing.as_ref().filter(|e| e.path == path).and_then(|e| e.saved.clone());
                         let w = Arc::unwrap_or_clone(worked);
                         self.editing =
                             Some(Editing { path, source: w.source, icc: w.icc, history: w.history, result: w.result, saved });
@@ -1308,7 +1388,7 @@ impl App {
                     Ok(dest) => {
                         self.card = None;
                         if let Some(e) = self.editing.as_mut().filter(|e| e.path == path) {
-                            e.saved = Some(e.history.changes());
+                            e.saved = Some(e.history.ops().to_vec());
                         }
                         let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         self.notice = Some(Notice::good(format!("Saved \u{201c}{name}\u{201d}; the original is as it was.")));
@@ -1380,6 +1460,164 @@ impl App {
                     return Task::none();
                 }
                 self.edit(Op::Resize { width, height })
+            }
+            Message::CropOpen | Message::StraightenOpen => {
+                if let Some(why) = self.not_editable() {
+                    self.notice = Some(Notice::bad(why));
+                    return Task::none();
+                }
+                let (Some(size), Some(entry), Shown::Ready(loaded)) = (self.picture_pixels(), self.current().cloned(), &self.shown) else {
+                    return Task::none();
+                };
+                if self.working {
+                    return Task::none();
+                }
+                let handle = loaded.frames[0].0.clone();
+                self.panel_open = true;
+                self.zoom = Zoom::Fit;
+                self.card = None;
+                self.menu = false;
+                if matches!(message, Message::CropOpen) {
+                    self.tool = Some(Tool::Crop { rect: tools::Rect::whole(size), ratio: tools::Ratio::Free });
+                    return Task::none();
+                }
+                // The picture before the turn, at screen size: iced cuts
+                // pictures over 2048 pixels into tiles, which don't turn
+                // together.
+                let editing = self.editing.as_ref().filter(|e| e.path == entry.path);
+                let last = editing.and_then(|e| e.history.last_straighten());
+                let (tenths, keep_shape) = last.unwrap_or((0, true));
+                self.tool = Some(Tool::Straighten { tenths, keep_shape, typed: angle_text(tenths), base: None, replaces: last.is_some() });
+                let before: Box<dyn FnOnce() -> Result<Picture, String> + Send> = match (editing, last) {
+                    // Changing the angle again: from the pixels before the
+                    // last straighten, so they are turned only once.
+                    (Some(e), Some(_)) => {
+                        let (source, icc) = (e.source.clone(), e.icc.clone());
+                        let ops = e.history.ops()[..e.history.ops().len() - 1].to_vec();
+                        Box::new(move || {
+                            let before = westlight_core::edit::apply(&source, &ops);
+                            Ok(westlight_core::decode::to_screen(&before, icc.as_deref().map(|v| v.as_slice())))
+                        })
+                    }
+                    _ => match handle {
+                        image::Handle::Rgba { width, height, pixels, .. } => {
+                            Box::new(move || Ok(Picture { width, height, rgba: pixels.to_vec() }))
+                        }
+                        _ => {
+                            let path = entry.path.clone();
+                            Box::new(move || first_frame(&path).map(|(p, icc)| westlight_core::decode::to_screen(&p, icc.as_deref())))
+                        }
+                    },
+                };
+                let path = entry.path.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let before = before()?;
+                            let full = (before.width, before.height);
+                            let small = westlight_core::edit::shrink(before, 2000);
+                            Ok((image::Handle::from_rgba(small.width, small.height, small.rgba), full))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    move |outcome| Message::StraightenBase(path.clone(), outcome),
+                )
+            }
+            Message::StraightenBase(path, outcome) => {
+                if self.current().is_none_or(|e| e.path != path) {
+                    return Task::none();
+                }
+                match (outcome, self.tool.as_mut()) {
+                    (Ok(found), Some(Tool::Straighten { base, .. })) => *base = Some(found),
+                    (Err(why), Some(Tool::Straighten { .. })) => {
+                        self.tool = None;
+                        self.notice = Some(Notice::bad(why));
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::CropRect(new) => {
+                if let Some(Tool::Crop { rect, .. }) = self.tool.as_mut() {
+                    *rect = new;
+                }
+                Task::none()
+            }
+            Message::CropRatio(chosen) => {
+                let size = self.picture_pixels();
+                if let (Some(Tool::Crop { rect, ratio }), Some(size)) = (self.tool.as_mut(), size) {
+                    *ratio = chosen;
+                    *rect = tools::largest(size, chosen.value(size));
+                }
+                Task::none()
+            }
+            Message::StraightenTo(_) | Message::StraightenBy(_) | Message::StraightenSlide(_) => {
+                if let Some(Tool::Straighten { tenths, typed, .. }) = self.tool.as_mut() {
+                    let most = westlight_core::straighten::MOST;
+                    *tenths = match message {
+                        Message::StraightenTo(t) => t,
+                        Message::StraightenBy(d) => tenths.saturating_add(d),
+                        Message::StraightenSlide(f) => (f * 10.0).round() as i16,
+                        _ => *tenths,
+                    }
+                    .clamp(-most, most);
+                    *typed = angle_text(*tenths);
+                }
+                Task::none()
+            }
+            Message::StraightenText(words) => {
+                if let Some(Tool::Straighten { tenths, typed, .. }) = self.tool.as_mut() {
+                    let clean: String = words.trim().trim_end_matches('\u{b0}').replace(',', ".").chars().filter(|c| !c.is_whitespace()).collect();
+                    if let Ok(degrees) = clean.parse::<f32>()
+                        && degrees.abs() <= 45.0
+                    {
+                        *tenths = (degrees * 10.0).round() as i16;
+                    }
+                    *typed = words.chars().take(8).collect();
+                }
+                Task::none()
+            }
+            Message::StraightenKeep(on) => {
+                if let Some(Tool::Straighten { keep_shape, .. }) = self.tool.as_mut() {
+                    *keep_shape = on;
+                }
+                Task::none()
+            }
+            Message::ToolCancel => {
+                self.tool = None;
+                Task::none()
+            }
+            Message::ToolApply => {
+                let Some(size) = self.picture_pixels() else { return Task::none() };
+                match self.tool.take() {
+                    Some(Tool::Crop { rect, .. }) => {
+                        let (x, y, width, height) = rect.pixels(size);
+                        if (x, y, width, height) == (0, 0, size.0, size.1) {
+                            return Task::none();
+                        }
+                        self.edit(Op::Crop { x, y, width, height })
+                    }
+                    Some(tool @ Tool::Straighten { base: None, .. }) => {
+                        // Still getting the picture ready.
+                        self.tool = Some(tool);
+                        Task::none()
+                    }
+                    Some(Tool::Straighten { tenths, keep_shape, replaces: true, .. }) => {
+                        let Some(e) = self.editing.as_ref() else { return Task::none() };
+                        if e.history.last_straighten() == Some((tenths, keep_shape)) {
+                            return Task::none();
+                        }
+                        let mut history = e.history.clone();
+                        history.undo();
+                        if tenths != 0 {
+                            history.push(Op::Straighten { tenths, keep_shape });
+                        }
+                        self.rebuild(history)
+                    }
+                    Some(Tool::Straighten { tenths: 0, .. }) | None => Task::none(),
+                    Some(Tool::Straighten { tenths, keep_shape, .. }) => self.edit(Op::Straighten { tenths, keep_shape }),
+                }
             }
             Message::Copy => {
                 self.menu = false;
@@ -1838,6 +2076,9 @@ impl App {
     /// The edit panel, as in Chris's mockup. Only what is built works; the
     /// rest says so when chosen (editing is spec phase 2).
     fn view_panel(&self) -> Element<'_, Message> {
+        if let Some(tool) = &self.tool {
+            return self.view_tool(tool);
+        }
         let l = look::look();
         let heading = |words: &'static str| text(words).size(16).color(l.muted);
         let item = |icon: &'static str, words: &'static str| -> Element<'_, Message> {
@@ -1872,12 +2113,12 @@ impl App {
                 tool("rotate-right", "Rotate right", "R", Message::Edit(Op::RotateRight)),
                 tool("flip", "Flip", "H", Message::Edit(Op::FlipHorizontal)),
                 tool("flip-vertical", "Flip upside down", "V", Message::Edit(Op::FlipVertical)),
-                item("crop", "Crop"),
+                tool("crop", "Crop", "C", Message::CropOpen),
                 tool("resize", "Resize", "", Message::ResizeOpen),
             ],
             hrule(),
             heading("Adjust"),
-            column![item("light", "Light and color"), item("straighten", "Straighten")],
+            column![item("light", "Light and color"), tool("straighten", "Straighten", "L", Message::StraightenOpen)],
             hrule(),
             heading("Tools"),
             column![item("erase", "Smart erase"), item("annotate", "Annotate"), ask],
@@ -1887,7 +2128,6 @@ impl App {
         let body = column![
             text("Edit image").size(24).font(semibold),
             scrollable(tools).height(Length::Fill),
-            text("Saving edits comes next; until then they can be undone or left behind.").size(13).color(l.muted),
             row![
                 tile("undo", "Undo", self.editing.as_ref().is_some_and(|e| e.history.can_undo()).then_some(Message::Undo)),
                 tile("redo", "Redo", self.editing.as_ref().is_some_and(|e| e.history.can_redo()).then_some(Message::Redo)),
@@ -1897,6 +2137,91 @@ impl App {
         .spacing(12)
         .padding([22, 18]);
         container(body).width(PANEL).height(Length::Fill).style(ui::panel).into()
+    }
+
+    /// The panel while Crop or Straighten is open: its settings, then Apply
+    /// and Cancel.
+    fn view_tool<'a>(&'a self, tool: &'a Tool) -> Element<'a, Message> {
+        let l = look::look();
+        let semibold = Font { weight: iced::font::Weight::Semibold, ..look::font() };
+        let hint = |words: &'static str| text(words).size(13).color(l.muted);
+        let small = |words: String, message: Message| button(text(words).size(13)).padding([4, 10]).style(ui::quiet).on_press(message);
+        let (title, body, ready): (&str, Element<'_, Message>, bool) = match tool {
+            Tool::Crop { rect, ratio } => {
+                let size = self.picture_pixels().unwrap_or((1, 1));
+                let (_, _, w, h) = rect.pixels(size);
+                let mut shapes = column![].spacing(6);
+                for pair in tools::Ratio::ALL.chunks(2) {
+                    let mut line = row![].spacing(6);
+                    for r in pair {
+                        let style = if r == ratio { ui::gold } else { ui::quiet };
+                        line = line.push(
+                            button(text(r.label()).size(14).width(Length::Fill).align_x(Alignment::Center))
+                                .padding([6, 8])
+                                .width(Length::Fill)
+                                .style(style)
+                                .on_press(Message::CropRatio(*r)),
+                        );
+                    }
+                    shapes = shapes.push(line);
+                }
+                let body = column![
+                    text("Shape").size(16).color(l.muted),
+                    shapes,
+                    text(format!("{w} \u{00d7} {h} pixels")).size(17),
+                    hint("Drag a corner or an edge, drag inside to move it, or drag outside to start again."),
+                ]
+                .spacing(12);
+                ("Crop", body.into(), true)
+            }
+            Tool::Straighten { tenths, keep_shape, typed, base, .. } => {
+                let Some((_, size)) = base else {
+                    return container(column![text("Straighten").size(24).font(semibold), hint("Getting the picture ready\u{2026}")].spacing(12).padding([22, 18]))
+                        .width(PANEL)
+                        .height(Length::Fill)
+                        .style(ui::panel)
+                        .into();
+                };
+                let (w, h) = westlight_core::straighten::size_after(*size, *tenths, *keep_shape);
+                let angle = row![
+                    text("Angle").size(16).color(l.muted),
+                    text_input("0.0", typed).size(16).padding([5, 8]).width(80).on_input(Message::StraightenText),
+                    text("\u{b0}").size(16),
+                    space::horizontal(),
+                    small("Level".into(), Message::StraightenTo(0)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                let steps = row![
+                    small("\u{2212}1\u{b0}".into(), Message::StraightenBy(-10)),
+                    small("\u{2212}0.1\u{b0}".into(), Message::StraightenBy(-1)),
+                    small("+0.1\u{b0}".into(), Message::StraightenBy(1)),
+                    small("+1\u{b0}".into(), Message::StraightenBy(10)),
+                ]
+                .spacing(4);
+                let body = column![
+                    angle,
+                    slider(-45.0f32..=45.0, *tenths as f32 / 10.0, Message::StraightenSlide).step(0.1f32),
+                    steps,
+                    toggler(*keep_shape).label("Keep the picture's shape").text_size(14).on_toggle(Message::StraightenKeep),
+                    text(format!("{w} \u{00d7} {h} pixels after")).size(17),
+                    hint("Drag along something that should be level or upright. The arrow keys turn by 0.1\u{b0}, with Shift by 1\u{b0}."),
+                ]
+                .spacing(12);
+                ("Straighten", body.into(), true)
+            }
+        };
+        let foot = row![
+            button(container(text("Cancel").size(16)).center_x(Length::Fill)).padding([10, 8]).width(Length::Fill).style(ui::tile).on_press(Message::ToolCancel),
+            button(container(text("Apply").size(16)).center_x(Length::Fill))
+                .padding([10, 8])
+                .width(Length::Fill)
+                .style(ui::gold)
+                .on_press_maybe(ready.then_some(Message::ToolApply)),
+        ]
+        .spacing(12);
+        let column = column![text(title).size(24).font(semibold), scrollable(body).height(Length::Fill), foot].spacing(16).padding([22, 18]);
+        container(column).width(PANEL).height(Length::Fill).style(ui::panel).into()
     }
 
     /// The ⋮ menu, under its button.
@@ -1948,6 +2273,32 @@ impl App {
 
     fn view_canvas(&self) -> Element<'_, Message> {
         let l = look::look();
+        if let (Some(tool), Shown::Ready(loaded)) = (&self.tool, &self.shown) {
+            let picture = (loaded.width, loaded.height);
+            let fill = |layer: tools::Layer| -> Element<'_, Message> {
+                match tool {
+                    Tool::Crop { rect, ratio } => {
+                        canvas(tools::Crop { handle: loaded.frames[0].0.clone(), picture, rect: *rect, ratio: ratio.value(picture), layer })
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into()
+                    }
+                    Tool::Straighten { tenths, keep_shape, base: Some((handle, size)), .. } => {
+                        canvas(tools::Straighten { handle: handle.clone(), picture: *size, tenths: *tenths, keep_shape: *keep_shape, layer })
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into()
+                    }
+                    Tool::Straighten { .. } => message("Getting the picture ready\u{2026}".into(), l.muted),
+                }
+            };
+            let drawn: Element<'_, Message> = if matches!(tool, Tool::Straighten { base: None, .. }) {
+                fill(tools::Layer::Marks)
+            } else {
+                stack![fill(tools::Layer::Picture), fill(tools::Layer::Marks)].width(Length::Fill).height(Length::Fill).into()
+            };
+            return container(drawn).width(Length::Fill).height(Length::Fill).style(ui::canvas(false, self.settings.background)).into();
+        }
         let body: Element<'_, Message> = match &self.shown {
             Shown::Nothing => {
                 let why = self.problem.clone().unwrap_or_else(|| "Open a picture to see it here, or open one from Strider.".into());
@@ -2311,6 +2662,8 @@ fn key_message(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Me
             "h" => Message::Edit(Op::FlipHorizontal),
             "v" => Message::Edit(Op::FlipVertical),
             "s" => Message::ResizeOpen,
+            "c" => Message::CropOpen,
+            "l" => Message::StraightenOpen,
             "d" => Message::Discard,
             "t" => Message::ToggleFilmstrip,
             _ => return None,
@@ -2429,5 +2782,7 @@ mod tests {
         assert!(key_message(&keyboard::Key::Character("q".into()), none).is_none());
         assert!(matches!(key_message(&named(Named::Delete), none), Some(Message::Trash)));
         assert!(matches!(key_message(&keyboard::Key::Character("c".into()), keyboard::Modifiers::CTRL), Some(Message::Copy)));
+        assert!(matches!(key_message(&keyboard::Key::Character("c".into()), none), Some(Message::CropOpen)));
+        assert!(matches!(key_message(&keyboard::Key::Character("l".into()), none), Some(Message::StraightenOpen)));
     }
 }

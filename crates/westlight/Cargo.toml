@@ -17,7 +17,7 @@ turbojpeg = "1.5"
 freedesktop-trash.workspace = true
 fellowship-ipc = { workspace = true, optional = true }
 fellowship-theme = { workspace = true, optional = true }
-iced = { version = "0.14", features = ["image", "svg", "tokio"] }
+iced = { version = "0.14", features = ["canvas", "image", "svg", "tokio"] }
 tokio = { version = "1", features = ["rt", "time", "process"] }
 serde_json.workspace = true
 libc = "0.2"
