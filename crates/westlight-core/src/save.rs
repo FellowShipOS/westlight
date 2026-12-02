@@ -15,8 +15,7 @@ use crate::format::Format;
 pub enum Output {
     Jpeg,
     Png,
-    /// Lossless WebP: the encoder Westlight has. Lossy WebP needs libwebp,
-    /// a choice still to bring to Chris.
+    /// WebP, lossless or lossy (`Request::lossy`).
     Webp,
 }
 
@@ -49,11 +48,6 @@ impl Output {
         }
     }
 
-    /// The output takes a quality setting.
-    pub fn has_quality(self) -> bool {
-        self == Output::Jpeg
-    }
-
     pub fn keeps_transparency(self) -> bool {
         self != Output::Jpeg
     }
@@ -63,8 +57,10 @@ impl Output {
 pub struct Request<'a> {
     pub picture: &'a Picture,
     pub output: Output,
-    /// JPEG quality, 1 to 100.
+    /// JPEG and lossy WebP quality, 1 to 100.
     pub quality: u8,
+    /// WebP stored lossy (libwebp, `crate::webp`) rather than lossless.
+    pub lossy: bool,
     /// EXIF as TIFF bytes (from `metadata::rewrite`).
     pub exif: Option<Vec<u8>>,
     /// The colour profile to embed.
@@ -127,6 +123,10 @@ pub fn encode(req: &Request) -> Result<Vec<u8>, String> {
                 let rgb = flatten(p, [0, 0, 0]);
                 enc.write_image(&rgb, p.width, p.height, image::ExtendedColorType::Rgb8).map_err(failed)?;
             }
+        }
+        Output::Webp if req.lossy => {
+            let plain = crate::webp::encode_lossy(p, req.quality)?;
+            out = crate::packets::webp_with(&plain, req.icc.as_deref(), req.exif.as_deref(), (p.width, p.height));
         }
         Output::Webp => {
             let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
@@ -249,7 +249,7 @@ mod tests {
     }
 
     fn request(p: &Picture, output: Output) -> Request<'_> {
-        Request { picture: p, output, quality: 92, exif: None, icc: None, background: [255, 255, 255], xmp: None, iptc: None }
+        Request { picture: p, output, quality: 92, lossy: false, exif: None, icc: None, background: [255, 255, 255], xmp: None, iptc: None }
     }
 
     #[test]

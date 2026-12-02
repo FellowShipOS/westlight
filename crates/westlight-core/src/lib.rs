@@ -16,6 +16,7 @@ pub mod recovery;
 pub mod xmp;
 pub mod iptc;
 pub mod packets;
+pub mod webp;
 #[cfg(test)]
 mod smalldisk;
 

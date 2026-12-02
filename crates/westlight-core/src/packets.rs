@@ -201,7 +201,49 @@ fn webp_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 const VP8X_XMP: u8 = 0x04;
+const VP8X_EXIF: u8 = 0x08;
 const VP8X_ALPHA: u8 = 0x10;
+const VP8X_ICC: u8 = 0x20;
+
+/// A plain WebP (libwebp's output) given a colour profile and EXIF: the
+/// `VP8X` header that says so, `ICCP` before the picture, `EXIF` after it,
+/// in the order the WebP container sets.
+pub fn webp_with(webp: &[u8], icc: Option<&[u8]>, exif: Option<&[u8]>, (w, h): (u32, u32)) -> Vec<u8> {
+    if icc.is_none() && exif.is_none() {
+        return webp.to_vec();
+    }
+    let chunks = webp_chunks(webp);
+    let picture: Vec<_> = chunks.iter().filter(|(k, _, _)| matches!(k, b"ALPH" | b"VP8 " | b"VP8L")).collect();
+    if picture.is_empty() {
+        return webp.to_vec();
+    }
+    let alpha = picture.iter().any(|(k, _, _)| k == b"ALPH")
+        || chunks.iter().any(|(k, d, _)| k == b"VP8X" && d.first().is_some_and(|f| f & VP8X_ALPHA != 0));
+    let mut flags = if alpha { VP8X_ALPHA } else { 0 };
+    if icc.is_some() {
+        flags |= VP8X_ICC;
+    }
+    if exif.is_some() {
+        flags |= VP8X_EXIF;
+    }
+    let mut vp8x = vec![flags, 0, 0, 0];
+    vp8x.extend_from_slice(&(w.saturating_sub(1)).to_le_bytes()[..3]);
+    vp8x.extend_from_slice(&(h.saturating_sub(1)).to_le_bytes()[..3]);
+    let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+    out.extend_from_slice(&webp_chunk(b"VP8X", &vp8x));
+    if let Some(icc) = icc {
+        out.extend_from_slice(&webp_chunk(b"ICCP", icc));
+    }
+    for (kind, data, _) in picture {
+        out.extend_from_slice(&webp_chunk(kind, data));
+    }
+    if let Some(exif) = exif {
+        out.extend_from_slice(&webp_chunk(b"EXIF", exif));
+    }
+    let riff = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&riff.to_le_bytes());
+    out
+}
 
 /// XMP put at the end of a WebP and flagged; a simple file gets the
 /// `VP8X` header that says so, with the picture's size and whether it has
@@ -251,8 +293,12 @@ mod tests {
     }
 
     fn saved(output: Output, p: &Picture, exif: bool) -> Vec<u8> {
+        saved_as(output, false, p, exif)
+    }
+
+    fn saved_as(output: Output, lossy: bool, p: &Picture, exif: bool) -> Vec<u8> {
         let tiff = exif.then(crate::metadata::tests::small_tiff);
-        let req = Request { picture: p, output, quality: 90, exif: tiff, icc: None, background: [255; 3], xmp: Some(XMP.to_vec()), iptc: Some(IPTC.to_vec()) };
+        let req = Request { picture: p, output, quality: 90, lossy, exif: tiff, icc: None, background: [255; 3], xmp: Some(XMP.to_vec()), iptc: Some(IPTC.to_vec()) };
         encode(&req).unwrap()
     }
 
@@ -276,6 +322,41 @@ mod tests {
                         assert!(crate::metadata::read_bytes(&bytes).is_some(), "{output:?} keeps its EXIF beside the XMP");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lossy_webp_carries_profile_exif_and_xmp_and_still_opens() {
+        let icc = b"a colour profile".to_vec();
+        for alpha in [255, 128] {
+            for exif in [false, true] {
+                let p = crate::webp::tests::photo(64, 48, alpha != 255);
+                let tiff = exif.then(crate::metadata::tests::small_tiff);
+                let req = Request { picture: &p, output: Output::Webp, quality: 80, lossy: true, exif: tiff, icc: Some(icc.clone()), background: [255; 3], xmp: Some(XMP.to_vec()), iptc: Some(IPTC.to_vec()) };
+                let bytes = encode(&req).unwrap();
+                let what = format!("alpha {alpha} exif {exif}");
+                assert!(crate::webp::is_lossy(&bytes), "{what}");
+                let kinds: Vec<[u8; 4]> = webp_chunks(&bytes).iter().map(|c| c.0).collect();
+                let mut want = vec![*b"VP8X", *b"ICCP"];
+                if alpha != 255 {
+                    want.push(*b"ALPH");
+                }
+                want.push(*b"VP8 ");
+                if exif {
+                    want.push(*b"EXIF");
+                }
+                want.push(*b"XMP ");
+                assert_eq!(kinds, want, "{what}: chunks in the container's order");
+                assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize, bytes.len() - 8, "{what}");
+                assert_eq!(read(&bytes).xmp.as_deref(), Some(XMP), "{what}");
+                assert_eq!(crate::metadata::read_bytes(&bytes).is_some(), exif, "{what}");
+                use image::ImageDecoder;
+                let mut dec = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+                assert_eq!(dec.icc_profile().unwrap(), Some(icc.clone()), "{what}");
+                let img = image::load_from_memory(&bytes).unwrap_or_else(|e| panic!("{what}: {e}")).to_rgba8();
+                assert_eq!(img.dimensions(), (64, 48));
+                assert_eq!(img.get_pixel(1, 1).0[3], if alpha == 255 { 255 } else { 100 }, "{what}");
             }
         }
     }

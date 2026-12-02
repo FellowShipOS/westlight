@@ -476,7 +476,15 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
         }
         _ => {}
     }
-    if form.output.has_quality() && !form.lossless_now() {
+    if form.output == Output::Webp {
+        let mut kinds = row![label("Stored")].spacing(6).align_y(Alignment::Center);
+        for (words, lossy) in [("Lossless (every pixel kept)", false), ("Lossy (smaller)", true)] {
+            let style = if form.lossy == lossy { ui::gold } else { ui::quiet };
+            kinds = kinds.push(button(text(words).size(13)).padding([4, 10]).style(style).on_press(Message::SaveLossy(lossy)));
+        }
+        body = body.push(kinds);
+    }
+    if form.quality_applies() {
         body = body.push(
             row![
                 label("Quality"),
@@ -535,8 +543,10 @@ pub fn save<'a>(form: &'a crate::SaveForm) -> Element<'a, Message> {
     let mut facts = format!("{w} \u{00d7} {h} pixels");
     if form.lossless_now() {
         facts.push_str(" \u{b7} no quality lost: the JPEG's blocks are moved, not encoded again");
-    } else if form.output == Output::Jpeg {
+    } else if form.quality_applies() {
         facts.push_str(" \u{b7} the picture is encoded again");
+    } else if form.output == Output::Webp {
+        facts.push_str(" \u{b7} lossless: every pixel kept");
     }
     body = body.push(text(facts).size(13).color(l.muted));
     if form.confirm_replace {

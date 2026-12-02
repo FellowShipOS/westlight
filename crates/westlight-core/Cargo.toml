@@ -27,6 +27,8 @@ libc = "0.2"
 quick-xml = "0.41"
 crc32fast = "1"
 flate2 = "1"
+# Lossy WebP (Chris, 2026-12-02) links the system's libwebp (Debian
+# libwebp7) directly from src/webp.rs: no crate, and no libwebp-dev needed.
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }

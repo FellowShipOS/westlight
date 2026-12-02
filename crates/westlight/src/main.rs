@@ -251,6 +251,9 @@ pub(crate) struct SaveForm {
     pub(crate) folder: PathBuf,
     pub(crate) output: westlight_core::save::Output,
     pub(crate) quality: u8,
+    /// A WebP is stored lossy (smaller, with a quality) rather than
+    /// lossless. Follows the original: lossy for a JPEG or a lossy WebP.
+    pub(crate) lossy: bool,
     pub(crate) keep: westlight_core::metadata::Keep,
     pub(crate) background: [u8; 3],
     /// What the picture carries, once read.
@@ -282,6 +285,16 @@ impl SaveForm {
         self.output == westlight_core::save::Output::Jpeg
             && !self.encode_again
             && matches!(self.lossless, Some((_, Fit::Perfect | Fit::Trim { .. })))
+    }
+
+    /// The save takes a quality: JPEG encoded again, or lossy WebP.
+    pub(crate) fn quality_applies(&self) -> bool {
+        use westlight_core::save::Output;
+        match self.output {
+            Output::Jpeg => !self.lossless_now(),
+            Output::Webp => self.lossy,
+            Output::Png => false,
+        }
     }
 }
 
@@ -399,7 +412,8 @@ enum Message {
     /// An edit worked out: the picture, the source pixels, the edits, the result.
     Edited(PathBuf, Result<Arc<Worked>, String>),
     SaveOpen,
-    SaveRead(PathBuf, Option<westlight_core::metadata::Carried>, bool, Option<(turbojpeg::TransformOp, westlight_core::lossless::Fit)>),
+    SaveRead(PathBuf, Option<westlight_core::metadata::Carried>, bool, Option<(turbojpeg::TransformOp, westlight_core::lossless::Fit)>, Option<bool>),
+    SaveLossy(bool),
     SaveEncodeAgain(bool),
     SaveName(String),
     SaveFolder,
@@ -1341,6 +1355,7 @@ impl App {
                     folder,
                     output,
                     quality: 90,
+                    lossy: entry.format == westlight_core::Format::Jpeg,
                     keep: westlight_core::metadata::Keep::default(),
                     background: [255, 255, 255],
                     carried: None,
@@ -1368,12 +1383,16 @@ impl App {
                     None => Some(Vec::new()),
                 };
                 let ops = ops.filter(|_| entry.format == westlight_core::Format::Jpeg);
+                let webp = entry.format == westlight_core::Format::Webp;
                 let path = entry.path.clone();
                 let focus = iced::widget::operation::focus(panels::SAVE_NAME_ID);
                 let read = Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let carried = std::fs::read(&path).ok().map(|b| westlight_core::metadata::look(&b));
+                            let bytes = std::fs::read(&path).ok();
+                            let carried = bytes.as_deref().map(westlight_core::metadata::look);
+                            // A WebP is saved the way it was stored.
+                            let lossy = bytes.as_deref().filter(|_| webp).map(westlight_core::webp::is_lossy);
                             let transparent = match pixels {
                                 Some(p) => westlight_core::save::has_transparency(&p),
                                 None => westlight_core::decode::source(&path).map(|(p, _)| westlight_core::save::has_transparency(&p)).unwrap_or(false),
@@ -1384,12 +1403,12 @@ impl App {
                                 let op = lossless::plan(lossless::orientation_of(&bytes), &ops)?;
                                 Some((op, lossless::fit(&bytes, op)))
                             });
-                            (path, carried, transparent, lossless)
+                            (path, carried, transparent, lossless, lossy)
                         })
                         .await
-                        .unwrap_or_else(|_| (PathBuf::new(), None, false, None))
+                        .unwrap_or_else(|_| (PathBuf::new(), None, false, None, None))
                     },
-                    |(path, carried, transparent, lossless)| Message::SaveRead(path, carried, transparent, lossless),
+                    |(path, carried, transparent, lossless, lossy)| Message::SaveRead(path, carried, transparent, lossless, lossy),
                 );
                 if !replace {
                     return Task::batch([focus, read]);
@@ -1412,13 +1431,22 @@ impl App {
                 );
                 Task::batch([read, check])
             }
-            Message::SaveRead(path, carried, transparent, lossless) => {
+            Message::SaveRead(path, carried, transparent, lossless, lossy) => {
                 if self.current().is_some_and(|e| e.path == path)
                     && let Some(form) = self.save.as_mut()
                 {
                     form.carried = carried;
                     form.transparent = transparent;
                     form.lossless = lossless;
+                    if let Some(lossy) = lossy {
+                        form.lossy = lossy;
+                    }
+                }
+                Task::none()
+            }
+            Message::SaveLossy(on) => {
+                if let Some(form) = self.save.as_mut() {
+                    form.lossy = on;
                 }
                 Task::none()
             }
@@ -2790,6 +2818,7 @@ fn save_copy(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<Pat
         picture: &picture,
         output: form.output,
         quality: form.quality,
+        lossy: form.lossy,
         exif: metadata::rewrite(exif.as_ref(), form.keep, (picture.width, picture.height)),
         icc,
         background: form.background,
@@ -2827,6 +2856,7 @@ fn replacement(path: &Path, edited: Option<Edited>, form: &SaveForm) -> Result<V
         picture: &picture,
         output: form.output,
         quality: form.quality,
+        lossy: form.lossy,
         exif: metadata::rewrite(exif.as_ref(), keep, (picture.width, picture.height)),
         icc,
         background: form.background,
