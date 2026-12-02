@@ -24,9 +24,10 @@ Progress section current as work lands.
 - Westlight's version is in both crates' `Cargo.toml`, recorded in
   CHANGELOG.md, tagged `vX.Y.Z` on `main`. Tags are never moved or deleted.
 - `Cargo.lock` is committed, and builds use `--locked`.
-- Git dependencies are pinned by tag (fellowship-libs, and fellowship-desktop
-  for `fellowship-ipc` and `fellowship-theme`); the lockfile records each
-  tag's commit. Move a pin on purpose, in a commit of its own.
+- Git dependencies are pinned by tag, all from fellowship-libs (including
+  `fellowship-ipc` and `fellowship-theme`, which moved there so this public
+  repository never needs the private fellowship-desktop); the lockfile records
+  each tag's commit. Move a pin on purpose, in a commit of its own.
 - FellowshipOS Desktop's image builds Westlight from a tag and checks that
   the tag is still the commit it was, and ships it as its own `westlight`
   package.

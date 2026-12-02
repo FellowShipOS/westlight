@@ -31,6 +31,6 @@ libwebp at run time (`libwebp7` on Debian).
 | `crates/westlight-core` | Which files are opened and in what order, decoding, saving, photo details, the store of originals. No UI and no Fellowship dependencies |
 | `crates/westlight` | The app (iced) |
 
-Shared crates (`natural-order`, the Trash, thumbnails, Open With and
-Strider's handoff note) come from
+Shared crates (`natural-order`, the Trash, thumbnails, Open With,
+Strider's handoff note, and the desktop's theme and messages) come from
 [fellowship-libs](https://github.com/slackerchris/fellowship-libs).
