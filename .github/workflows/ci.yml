@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # What anyone gets from `cargo build`: no Fellowship desktop needed.
+          - name: standalone
+            features: ""
+          # What FellowshipOS Desktop builds.
+          - name: fellowship
+            features: --features westlight/fellowship
+    steps:
+      - uses: actions/checkout@v7
+      # cmake and nasm build the libjpeg-turbo bundled with the turbojpeg
+      # crate; GLib for open-with; libwebp7 is loaded at run time for lossy
+      # WebP, which the tests save.
+      - name: System libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake nasm pkg-config libglib2.0-dev libwebp7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets ${{ matrix.features }} -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace ${{ matrix.features }}

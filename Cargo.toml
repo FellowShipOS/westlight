@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+
+# Every git dependency is pinned by tag; Cargo.lock records the tag's commit
+# and builds use --locked (AGENTS.md, "Releases").
+[workspace.dependencies]
+natural-order = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.1.0" }
+freedesktop-trash = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.1.0" }
+freedesktop-thumbnails = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.1.0" }
+open-with = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.1.0" }
+strider-view = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.1.0" }
+# Only with the `fellowship` feature: the desktop's theme and its compositor's
+# messages. They stay in fellowship-desktop, which releases them.
+fellowship-ipc = { git = "https://github.com/slackerchris/fellowship-desktop", tag = "v0.10.1" }
+fellowship-theme = { git = "https://github.com/slackerchris/fellowship-desktop", tag = "v0.10.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Keep Westlight quick to rebuild but run iced and the image decoders
+# optimized: unoptimized decoding is too slow to judge.
+[profile.dev.package."*"]
+opt-level = 2

@@ -10,7 +10,7 @@ This revision records Chris's decisions of November 30, 2026. Those decisions **
 
 | Topic | Decision |
 | --- | --- |
-| Home | Planned in the fellowship-desktop repository, built so it can later move into its own repository and keep its own version |
+| Home | Planned in the fellowship-desktop repository, built so it can later move into its own repository and keep its own version. Moved to its own repository, with its history, on 2026-12-02 (Chris): standalone is the default build, and FellowshipOS Desktop turns on the `fellowship` feature |
 | AI | Both local and cloud backends; local is the default. Local inpainting makes smart erase work offline. Choose a model only after evaluating quality, licence, packaging, and performance on target hardware |
 | Lossless edits | Lossless JPEG rotate and flip where possible. Any edit that needs recompression or trimming says so before saving |
 | Saving | Save copy is the default; Replace original is included. A recoverable original is kept before every replacement, working with the planned Rewind service and also when Westlight runs standalone |
@@ -47,7 +47,7 @@ before Phase 0's Ristretto check in the VM. On the `westlight/viewer` branch:
 | Open dialog (Ctrl+O, the ⋮ menu, and a button in an empty window), through zenity as Settings does | `crates/westlight/src/main.rs` |
 | The Strider handoff: before Strider opens a file it notes the files it shows, in its order and filter, in a private runtime file; Westlight started for one of them within 30 seconds goes through those pictures in that order | `crates/strider-view` |
 | Notices go away by themselves (12 seconds when they offer Undo) | `crates/westlight/src/main.rs` |
-| Unit tests (core, ordering, zoom, opening and following the folder, handoff note, colour conversion, keys) and a nested-session test of 31 steps (16 at the end of Phase 1) with screenshots, including Strider double-clicking a picture that opens in Westlight | `tests/westlight.sh` |
+| Unit tests (core, ordering, zoom, opening and following the folder, handoff note, colour conversion, keys) and a nested-session test of 31 steps (16 at the end of Phase 1) with screenshots, including Strider double-clicking a picture that opens in Westlight | `tests/westlight.sh` in fellowship-desktop, which needs the desktop's nested session |
 
 Everything in the Edit panel, and Save copy and its menu, are on screen but
 not built (Phase 2 onwards): they say so when chosen. Four of the panel's entries came from
