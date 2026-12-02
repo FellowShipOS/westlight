@@ -7,8 +7,9 @@ edition.workspace = true
 
 [features]
 # Fellowship desktop integration: its theme, fonts, and Strider's remembered
-# sort. Built without it, Westlight runs on any desktop with a neutral look.
-default = ["fellowship"]
+# sort. Off by default, so Westlight runs on any desktop with a neutral look;
+# FellowshipOS Desktop's builds turn it on (`--features fellowship`).
+default = []
 fellowship = ["dep:fellowship-theme", "dep:fellowship-ipc"]
 
 [dependencies]
