@@ -2,6 +2,12 @@
 
 Westlight keeps its own version, apart from FellowshipOS Desktop's.
 
+## 0.2.0 (2026-12-04)
+
+- Updated `fellowship-libs` pin to `v0.6.0` and adopted `fellowship-focus` for
+  editable text inputs (right-click & `Menu`/`Shift+F10` edit menu, per-field
+  Undo/Redo, middle-click primary paste) and keyboard-focusable buttons.
+
 ## 0.1.0 (2026-12-02)
 
 - Moved from fellowship-desktop into its own repository, with its history.

@@ -2,7 +2,7 @@
 name = "westlight-core"
 description = "Westlight's core: which files it opens, their order, and decoding them; no UI and no Fellowship dependencies"
 # Westlight keeps its own version, apart from the desktop's (docs/westlight-spec.md).
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 
 [dependencies]
