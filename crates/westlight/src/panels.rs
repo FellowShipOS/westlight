@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use iced::widget::{button, column, container, image, row, scrollable, slider, space, text, text_input, toggler};
+use fellowship_focus::{button, text_input};
+use iced::widget::{button as iced_button, column, container, image, row, scrollable, slider, space, text, toggler};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use westlight_core::Entry;
 use westlight_core::details::{self, Details};
@@ -69,8 +70,8 @@ pub fn filmstrip<'a>(list: &'a [Entry], index: usize, thumbs: &'a HashMap<PathBu
         let current = i == index;
         let tile = button(inside).padding(2).width(TILE).height(TILE).on_press(Message::Jump(i)).style(move |_: &Theme, status| {
             let l = look();
-            let edge = if current { l.accent } else if matches!(status, button::Status::Hovered) { l.border } else { l.sunk };
-            button::Style {
+            let edge = if current { l.accent } else if matches!(status, iced_button::Status::Hovered) { l.border } else { l.sunk };
+            iced_button::Style {
                 background: Some(Background::Color(l.sunk)),
                 border: Border { color: edge, width: if current { 2.0 } else { 1.0 }, radius: 6.0.into() },
                 ..Default::default()

@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{button, canvas, column, container, image, mouse_area, row, scrollable, slider, space, stack, text, text_input, toggler};
+use fellowship_focus::{button, text_input};
+use iced::widget::{button as iced_button, canvas, column, container, image, mouse_area, row, scrollable, slider, space, stack, text, toggler};
 use iced::{Alignment, Color, Element, Font, Length, Point, Size, Subscription, Task, Theme, keyboard, mouse, window};
 use freedesktop_trash::Trashed;
 use westlight_core::Picture;
@@ -3052,11 +3053,11 @@ fn labelled<'a>(
     words: &'static str,
     enabled: bool,
     message: Message,
-    style: fn(&Theme, button::Status) -> button::Style,
+    style: fn(&Theme, iced_button::Status) -> iced_button::Style,
 ) -> Element<'a, Message> {
     let l = look::look();
-    let gold = std::ptr::fn_addr_eq(style, ui::gold as fn(&Theme, button::Status) -> button::Style);
-    let ink = if gold { l.accent_text } else if std::ptr::fn_addr_eq(style, ui::outlined as fn(&Theme, button::Status) -> button::Style) { l.accent } else { ui::ink(enabled) };
+    let gold = std::ptr::fn_addr_eq(style, ui::gold as fn(&Theme, iced_button::Status) -> iced_button::Style);
+    let ink = if gold { l.accent_text } else if std::ptr::fn_addr_eq(style, ui::outlined as fn(&Theme, iced_button::Status) -> iced_button::Style) { l.accent } else { ui::ink(enabled) };
     let line = row![ui::icon(name, 20.0, ink), text(words).size(17)].spacing(10).align_y(Alignment::Center);
     button(line).padding([8, 14]).style(style).on_press_maybe(enabled.then_some(message)).into()
 }
