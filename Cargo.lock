@@ -1221,8 +1221,8 @@ dependencies = [
 
 [[package]]
 name = "freedesktop-trash"
-version = "0.6.0"
-source = "git+https://github.com/FellowShipOS/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
+version = "0.9.1"
+source = "git+https://github.com/FellowShipOS/fellowship-libs?tag=v0.9.1#9a81f556a414eb2fab2b19a86c57aed943df243d"
 dependencies = [
  "chrono",
  "libc",
@@ -4802,7 +4802,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "westlight"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "fellowship-focus",
@@ -4824,7 +4824,7 @@ dependencies = [
 
 [[package]]
 name = "westlight-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "flate2",

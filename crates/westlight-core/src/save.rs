@@ -213,23 +213,74 @@ fn write_with(dest: &Path, bytes: &[u8], replace: bool, mode: Option<u32>) -> Re
     let placed = if replace {
         std::fs::rename(&tmp, dest)
     } else {
-        // A hard link fails if something appeared at `dest` meanwhile, so a
-        // file is never replaced by accident; disks without hard links
-        // (some shares) fall back to a rename after the check above.
-        match std::fs::hard_link(&tmp, dest) {
-            Ok(()) => std::fs::remove_file(&tmp),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-            Err(_) => std::fs::rename(&tmp, dest),
-        }
+        place_new_atomic(&tmp, dest)
     };
     if let Err(e) = placed {
         let _ = std::fs::remove_file(&tmp);
+        if !replace && e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(format!("There is already a file called \u{201c}{name}\u{201d} there."));
+        }
         return Err(format!("\u{201c}{name}\u{201d} couldn't be put in place: {e}"));
     }
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// Atomically place `tmp` at `dest` without replacing any existing file
+/// (SR-05): uses Linux `renameat2(..., RENAME_NOREPLACE)`, falling back only to
+/// atomic `hard_link` + `remove_file` if the filesystem does not implement
+/// `RENAME_NOREPLACE`. Never falls back to replacing `rename`.
+fn place_new_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    place_new_with(tmp, dest, renameat2_noreplace, |src, dst| {
+        std::fs::hard_link(src, dst)?;
+        std::fs::remove_file(src)
+    })
+}
+
+fn place_new_with<R, L>(tmp: &Path, dest: &Path, rename_no_replace: R, hard_link_place: L) -> std::io::Result<()>
+where
+    R: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match rename_no_replace(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) => {
+            hard_link_place(tmp, dest)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn renameat2_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    let c_from = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid source path"))?;
+    let c_to = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid destination path"))?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err))
+    } else {
+        Err(err)
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +404,61 @@ mod tests {
         assert_eq!(copy_name(&orig, Output::Png), d.join("IMG_1 (edited).png"));
         std::fs::write(d.join("IMG_1 (edited).png"), b"x").unwrap();
         assert_eq!(copy_name(&orig, Output::Png), d.join("IMG_1 (edited 2).png"));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn place_new_atomic_refuses_concurrent_destination_without_overwrite() {
+        let d = scratch("noreplace");
+        let tmp = d.join(".photo.jpg.westlight-tmp");
+        let dest = d.join("photo.jpg");
+        std::fs::write(&tmp, b"new-bytes").unwrap();
+        std::fs::write(&dest, b"existing-bytes").unwrap();
+        let err = place_new_atomic(&tmp, &dest).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing-bytes");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"new-bytes");
+
+        // Moving onto an unoccupied destination succeeds atomically.
+        let dest2 = d.join("photo-2.jpg");
+        place_new_atomic(&tmp, &dest2).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&dest2).unwrap(), b"new-bytes");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn place_new_never_falls_back_to_replacing_rename_when_noreplace_and_hardlink_fail() {
+        let d = scratch("no-fallback-rename");
+        let tmp = d.join(".a.png.westlight-tmp");
+        let dest = d.join("a.png");
+        std::fs::write(&tmp, b"new-bytes").unwrap();
+        std::fs::write(&dest, b"existing-bytes").unwrap();
+
+        let err = place_new_with(
+            &tmp,
+            &dest,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing-bytes", "destination must remain untouched");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"new-bytes");
+
+        // When RENAME_NOREPLACE is unsupported, atomic hard_link fallback still refuses existing dest.
+        let err2 = place_new_with(
+            &tmp,
+            &dest,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            |src, dst| {
+                std::fs::hard_link(src, dst)?;
+                std::fs::remove_file(src)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing-bytes");
         std::fs::remove_dir_all(d).ok();
     }
 }

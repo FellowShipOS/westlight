@@ -10,7 +10,7 @@ edition = "2024"
 [workspace.dependencies]
 fellowship-focus = { git = "https://github.com/FellowShipOS/fellowship-libs", tag = "v0.6.0" }
 natural-order = { git = "https://github.com/FellowShipOS/fellowship-libs", tag = "v0.6.0" }
-freedesktop-trash = { git = "https://github.com/FellowShipOS/fellowship-libs", tag = "v0.6.0" }
+freedesktop-trash = { git = "https://github.com/FellowShipOS/fellowship-libs", tag = "v0.9.1" }
 freedesktop-thumbnails = { git = "https://github.com/FellowShipOS/fellowship-libs", tag = "v0.6.0" }
 open-with = { git = "https://github.com/FellowShipOS/fellowship-libs", tag = "v0.6.0" }
 strider-view = { git = "https://github.com/FellowShipOS/fellowship-libs", tag = "v0.6.0" }
